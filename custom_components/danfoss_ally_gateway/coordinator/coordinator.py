@@ -320,28 +320,38 @@ class RoomCoordinator:
         # Track availability
         self._last_trv_update_time[trv_id] = time.monotonic()
 
-        # Manual dial change in a multi-TRV room: show the new value right away
-        # and guard against stale reports from TRVs that have not yet received
-        # the forwarded setpoint. Must run before _update_room_state().
+        # Classify setpoint changes. Confirmations of our own writes are
+        # never manual changes, regardless of setpoint_change_source(Z2M may
+        # reporte a stale "manual"). Must run before _update_room_state(),
+        # which may clear the pending setpoint.
+        new_setpoint = trv_state.occupied_heating_setpoint
+        is_manual_change = False
         if (
             old_state is not None
-            and len(self._trv_ids) > 1
-            and trv_state.occupied_heating_setpoint is not None
-            and trv_state.occupied_heating_setpoint
-            != old_state.occupied_heating_setpoint
-            and trv_state.setpoint_change_source == SETPOINT_SOURCE_MANUAL
+            and new_setpoint is not None
+            and new_setpoint != old_state.occupied_heating_setpoint
         ):
-            self._begin_pending_setpoint(
-                trv_state.occupied_heating_setpoint,
-                {trv_id: old_state.occupied_heating_setpoint},
+            own_echo = self._setpoint.consume_own_echo(trv_id, new_setpoint)
+            is_manual_change = (
+                not own_echo
+                and trv_state.setpoint_change_source == SETPOINT_SOURCE_MANUAL
             )
-            self.state.target_temperature = trv_state.occupied_heating_setpoint
+
+            # Manual dial change in a multi-TRV room: show the new value right
+            # away and guard against stale reports from TRVs that have not yet
+            # received the forwarded setpoint.
+            if is_manual_change and len(self._trv_ids) > 1:
+                self._begin_pending_setpoint(
+                    new_setpoint,
+                    {trv_id: old_state.occupied_heating_setpoint},
+                )
+                self.state.target_temperature = new_setpoint
 
         # Update aggregated room state
         self._update_room_state()
 
         # Setpoint coordination
-        if old_state is not None:
+        if is_manual_change and old_state is not None:
             self.hass.async_create_task(
                 self._async_check_setpoint_coordination(trv_id, old_state, trv_state)
             )

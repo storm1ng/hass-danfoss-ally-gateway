@@ -18,6 +18,8 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from ..backend import DanfossBackend, TRVState
 from ..const import (
     REMOTE_CLIMATE_SUPPRESS_SECONDS,
+    SETPOINT_MATCH_TOLERANCE,
+    SETPOINT_PENDING_TIMEOUT,
     SETPOINT_SOURCE_MANUAL,
     SETPOINT_TYPE_USER,
 )
@@ -46,6 +48,11 @@ class SetpointDelegate:
         self._programmatic: bool = False
         self._remote_suppress_until: float = 0.0
 
+        # Recent setpoint writes per TRV: [(value, expiry_monotonic), ...]
+        # Used to recognise TRV confirmations of our own writes (which may
+        # carry a stale/misleading setpoint_change_source = manual)
+        self._recent_writes: dict[str, list[tuple[float, float]]] = {}
+
     @property
     def is_programmatic(self) -> bool:
         """Return True if a programmatic setpoint write is in progress."""
@@ -54,6 +61,34 @@ class SetpointDelegate:
     def is_remote_suppressed(self) -> bool:
         """Return True if remote climate events should be ignored (anti-echo)."""
         return time.monotonic() < self._remote_suppress_until
+
+    def _record_write(self, trv_id: str, value: float) -> None:
+        """Remember that `value` was sent to `trv_id`"""
+        self._recent_writes.setdefault(trv_id, []).append(
+            (value, time.monotonic() + SETPOINT_PENDING_TIMEOUT)
+        )
+
+    def _store_writes(self, trv_id: str, entries: list[tuple[float, float]]) -> None:
+        if entries:
+            self._recent_writes[trv_id] = entries
+        else:
+            self._recent_writes.pop(trv_id, None)
+
+    def consume_own_echo(self, trv_id: str, value: float) -> bool:
+        """Return True fi `value` confirms a recent write to `trv_id`
+
+        A matching entry is consumed so each write matches one confirmation.
+        Expired entries are pruned.
+        """
+        now = time.monotonic()
+        entries = [e for e in self._recent_writes.get(trv_id, []) if e[1] > now]
+        for i, (written, _expiry) in enumerate(entries):
+            if abs(written - value) < SETPOINT_MATCH_TOLERANCE:
+                del entries[i]
+                self._store_writes(trv_id, entries)
+                return True
+        self._store_writes(trv_id, entries)
+        return False
 
     async def async_check_manual_change(
         self,
@@ -95,6 +130,7 @@ class SetpointDelegate:
                     for other_trv in self._trv_ids:
                         if other_trv == trv_id:
                             continue
+                        self._record_write(other_trv, new_setpoint)
                         try:
                             await self._backend.async_send_setpoint_command(
                                 other_trv, new_setpoint, SETPOINT_TYPE_USER
@@ -121,6 +157,7 @@ class SetpointDelegate:
             self._programmatic = True
             try:
                 for trv_id in self._trv_ids:
+                    self._record_write(trv_id, temperature)
                     try:
                         await self._backend.async_set_occupied_heating_setpoint(
                             trv_id, temperature
