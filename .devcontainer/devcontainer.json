@@ -5,9 +5,6 @@
     "forwardPorts": [
         8123
     ],
-    "mounts": [
-        "source=${localEnv:HOME}/.gnupg,target=/home/vscode/.gnupg,type=bind,consistency=cached"
-    ],
     "portsAttributes": {
         "8123": {
             "label": "Home Assistant",
