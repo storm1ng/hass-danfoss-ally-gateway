@@ -52,6 +52,9 @@ from ..const import (
     HEAT_SOURCE_CLIMATE,
     LOAD_BALANCE_DISABLED_VALUE,
     LOAD_BALANCE_INVALID_THRESHOLD,
+    SETPOINT_MATCH_TOLERANCE,
+    SETPOINT_PENDING_TIMEOUT,
+    SETPOINT_SOURCE_MANUAL,
     SW_ERROR_TIME_LOST,
     TRV_AVAILABILITY_TIMEOUT,
     WINDOW_OPEN_DETECTED,
@@ -84,6 +87,14 @@ class RoomState:
     load_balancing_enabled: bool = False
     available: bool = False
     trv_states: dict[str, TRVState] = field(default_factory=dict)
+
+
+@dataclass
+class _PendingSetpoint:
+    """A setpoint written by the coordinator that TRVs have not yet confirmed."""
+
+    target: float
+    stale: dict[str, set[float]] = field(default_factory=dict)
 
 
 # Type for room state update listeners
@@ -127,6 +138,10 @@ class RoomCoordinator:
 
         # TRV availability tracking
         self._last_trv_update_time: dict[str, float] = {}
+
+        # Pending setpoint guard (suppresses stale TRV setpoints after a write)
+        self._pending_setpoint: _PendingSetpoint | None = None
+        self._unsub_pending_timeout: CALLBACK_TYPE | None = None
 
         # ── Delegates ─────────────────────────────────────────────────
         self._ext_temp = ExtTempDelegate(
@@ -276,6 +291,7 @@ class RoomCoordinator:
         self._load_balance.cancel_timer()
         self._time_sync.cancel_timer()
         self._schedule.cancel_timer()
+        self._clear_pending_setpoint()
 
         # Unsubscribe from everything
         for unsub in self._unsub_callbacks:
@@ -303,6 +319,23 @@ class RoomCoordinator:
 
         # Track availability
         self._last_trv_update_time[trv_id] = time.monotonic()
+
+        # Manual dial change in a multi-TRV room: show the new value right away
+        # and guard against stale reports from TRVs that have not yet received
+        # the forwarded setpoint. Must run before _update_room_state().
+        if (
+            old_state is not None
+            and len(self._trv_ids) > 1
+            and trv_state.occupied_heating_setpoint is not None
+            and trv_state.occupied_heating_setpoint
+            != old_state.occupied_heating_setpoint
+            and trv_state.setpoint_change_source == SETPOINT_SOURCE_MANUAL
+        ):
+            self._begin_pending_setpoint(
+                trv_state.occupied_heating_setpoint,
+                {trv_id: old_state.occupied_heating_setpoint},
+            )
+            self.state.target_temperature = trv_state.occupied_heating_setpoint
 
         # Update aggregated room state
         self._update_room_state()
@@ -390,11 +423,15 @@ class RoomCoordinator:
             if temps:
                 self.state.current_temperature = sum(temps) / len(temps)
 
-        # Target temperature: first TRV in configured order
+        # Target temperature: first TRV in configured order, unless the
+        # reported value is a stale echo of a setpoint we are replacing.
         for trv_id in self._trv_ids:
             trv = states.get(trv_id)
             if trv is not None and trv.occupied_heating_setpoint is not None:
-                self.state.target_temperature = trv.occupied_heating_setpoint
+                if self._accept_reported_setpoint(
+                    trv_id, trv.occupied_heating_setpoint
+                ):
+                    self.state.target_temperature = trv.occupied_heating_setpoint
                 break
 
         # Pi heating demand: max
@@ -438,9 +475,111 @@ class RoomCoordinator:
 
     async def async_set_room_temperature(self, temperature: float) -> None:
         """Set target temperature for the entire room."""
-        await self._setpoint.async_set_room_temperature(temperature)
+        self._begin_pending_setpoint(temperature)
         self.state.target_temperature = temperature
         self._notify_state_update()
+        await self._setpoint.async_set_room_temperature(temperature)
+
+    @callback
+    def _begin_pending_setpoint(
+        self,
+        target: float,
+        overrides: dict[str, float | None] | None = None,
+    ):
+        """Start (or extend) suppression of stale TRV setpoints.
+
+        ``overrides`` replaces the cached setpoint used as "stale" for specific
+        TRVs (needed when the TRV cache already contains the new value).
+        """
+        previous: dict[str, float | None] = {
+            tid: s.occupied_heating_setpoint for tid, s in self.state.trv_states.items()
+        }
+        if overrides:
+            previous.update(overrides)
+
+        stale: dict[str, set[float]] = {
+            tid: {value} for tid, value in previous.items() if value is not None
+        }
+
+        # Rapid consecutive writes: earlier targets and stale values are
+        # still in flight and must be treated as stale.
+        old = self._pending_setpoint
+        if old is not None:
+            for tid in set(stale) | set(old.stale) | set(self._trv_ids):
+                stale.setdefault(tid, set()).update(old.stale.get(tid, set()))
+                stale[tid].add(old.target)
+
+        # Never treat the new target itself as stale.
+        for values in stale.values():
+            values.discard(target)
+
+        self._cancel_pending_timer()
+        self._pending_setpoint = _PendingSetpoint(target=target, stale=stale)
+        self._unsub_pending_timeout = async_call_later(
+            self.hass, SETPOINT_PENDING_TIMEOUT, self._handle_pending_timeout
+        )
+
+    @callback
+    def _accept_reported_setpoint(self, trv_id: str, value: float) -> bool:
+        """Return True if a reported TRV setpoint should update to room target."""
+        pending = self._pending_setpoint
+        if pending is None:
+            return True
+
+        if abs(value - pending.target) < SETPOINT_MATCH_TOLERANCE:
+            _LOGGER.debug(
+                "Room '%s': TRV %s confirmed setpoint %.1f°C",
+                self._room_name,
+                trv_id,
+                value,
+            )
+            self._clear_pending_setpoint()
+            return True
+
+        if any(
+            abs(value - s) < SETPOINT_MATCH_TOLERANCE
+            for s in pending.stale.get(trv_id, ())
+        ):
+            _LOGGER.debug(
+                "Room '%s': ignore stale setpoont %.1f°C from TRV %s (pending %.1f°C)",
+                self._room_name,
+                value,
+                trv_id,
+                pending.target,
+            )
+            return False
+
+        # Genuinely new value (dial, schedule, external tool) wins.
+        self._clear_pending_setpoint()
+        return True
+
+    @callback
+    def _handle_pending_timeout(self, _now: Any) -> None:
+        """Give up waiting for confirmation and resync from TRV state."""
+        self._unsub_pending_timeout = None
+        if self._pending_setpoint is None:
+            return
+        _LOGGER.debug(
+            "Room '%s': setpoint %.1f°C not confirmed within %ss, resyncing",
+            self._room_name,
+            self._pending_setpoint.target,
+            SETPOINT_PENDING_TIMEOUT,
+        )
+        self._pending_setpoint = None
+        self._update_room_state()
+        self._notify_state_update()
+
+    @callback
+    def _clear_pending_setpoint(self) -> None:
+        """Drop the pending setpoint and cancel its timeout."""
+        self._pending_setpoint = None
+        self._cancel_pending_timer()
+
+    @callback
+    def _cancel_pending_timer(self) -> None:
+        if self._unsub_pending_timeout is not None:
+            self._unsub_pending_timeout()
+            self._unsub_pending_timeout = None
 
     # ── Heat Availability ─────────────────────────────────────────────
 
