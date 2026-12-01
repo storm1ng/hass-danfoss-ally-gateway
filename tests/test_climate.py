@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 from conftest import device_info_value
 from homeassistant.components.climate.const import (
     PRESET_NONE,
@@ -20,8 +22,9 @@ from custom_components.danfoss_ally_gateway.const import (
     SCHEDULE_MODE_MANUAL,
     SCHEDULE_MODE_SCHEDULE,
     SCHEDULE_MODE_SCHEDULE_PREHEAT,
+    SETPOINT_SOURCE_MANUAL,
 )
-from tests.conftest import flush_setpoint_writes
+from tests.conftest import flush_setpoint_writes, report_setpoint
 
 
 class TestClimateEntityCreation:
@@ -161,6 +164,70 @@ class TestClimateEntityState:
         assert entity.min_temp == 5.0
         assert entity.max_temp == 35.0
         assert entity.target_temperature_step == 0.5
+
+
+async def _setup_entity(make_room, monkeypatch, subentry_data, initial=20.0):
+    coord, _ = await make_room(subentry_data, initial)
+    entity = create_room_entities(coord, "entry1", "sub1")[0]
+    written: list[float | None] = []
+    monkeypatch.setattr(
+        entity,
+        "async_write_ha_state",
+        MagicMock(side_effect=lambda: written.append(entity.native_target_temperature)),
+    )
+    await entity.async_added_to_hass()
+    return coord, entity, written
+
+
+class TestClimateSetpointStability:
+    """The entity's target temperature must never jump back (frontend view)."""
+
+    async def test_set_temperature_written_immediately(
+        self, hass, mock_backend, subentry_data, make_room, monkeypatch
+    ):
+        coord, entity, written = await _setup_entity(
+            make_room, monkeypatch, subentry_data
+        )
+        await entity.async_set_temperature(**{ATTR_TEMPERATURE: 22.0})
+        assert written == [22.0]  # before any TRV write
+        mock_backend.async_set_occupied_heating_setpoint.assert_not_called()
+        await entity.async_will_remove_from_hass()
+
+    async def test_rapid_changes_with_replays_never_jump_back(
+        self, hass, mock_backend, subentry_data, make_room, monkeypatch
+    ):
+        coord, entity, written = await _setup_entity(
+            make_room, monkeypatch, subentry_data, initial=22.5
+        )
+        taps = [19.5, 18.5, 17.0, 21.5, 20.0, 23.5]
+        for v in taps:
+            await entity.async_set_temperature(**{ATTR_TEMPERATURE: v})
+        await flush_setpoint_writes(hass)
+
+        for trv in ("trv_1", "trv_2"):
+            for v in (23.5, 22.5, 19.5, 23.5, 19.5):  # confirm + stale replays
+                report_setpoint(mock_backend, trv, v)
+                await hass.async_block_till_done()
+
+        assert written[: len(taps)] == taps
+        assert all(t == 23.5 for t in written[len(taps) :])
+        assert entity.native_target_temperature == 23.5
+        await entity.async_will_remove_from_hass()
+
+    async def test_manual_dial_shown_once(
+        self, hass, mock_backend, subentry_data, make_room, monkeypatch
+    ):
+        coord, entity, written = await _setup_entity(
+            make_room, monkeypatch, subentry_data
+        )
+        report_setpoint(mock_backend, "trv_2", 22.0, SETPOINT_SOURCE_MANUAL)
+        await hass.async_block_till_done()
+        report_setpoint(mock_backend, "trv_1", 20.0)  # forward not yet applied
+        await hass.async_block_till_done()
+
+        assert 20.0 not in written
+        assert entity.native_target_temperature == 22.0
+        await entity.async_will_remove_from_hass()
 
 
 class TestClimatePresetMode:
