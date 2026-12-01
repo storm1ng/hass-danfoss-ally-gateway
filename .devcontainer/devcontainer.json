@@ -21,6 +21,18 @@
                 "github.vscode-pull-request-github"
             ],
             "settings": {
+                "python.defaultInterpreterPath": "/usr/local/python/current/bin/python",
+                "python.analysis.extraPaths": [
+                    "${workspaceFolder}",
+                    "${workspaceFolder}/custom_components"
+                ],
+                "python.analysis.indexing": true,
+                "python.analysis.packageIndexDepths": [
+                    {
+                        "name": "homeassistant",
+                        "depth": 3
+                    }
+                ],
                 "files.eol": "\n",
                 "editor.tabSize": 4,
                 "editor.formatOnPaste": true,
