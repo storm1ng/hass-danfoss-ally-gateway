@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import async_fire_time_changed_exact
 
 from custom_components.danfoss_ally_gateway.backend import DanfossBackend, TRVState
 from custom_components.danfoss_ally_gateway.const import (
@@ -24,12 +27,12 @@ from custom_components.danfoss_ally_gateway.const import (
     CONF_TRV_ENTITIES,
     DEFAULT_AT_HOME_TEMP,
     DEFAULT_AWAY_TEMP,
+    SETPOINT_WRITE_DEBOUNCE,
 )
 from custom_components.danfoss_ally_gateway.coordinator import RoomCoordinator
 
+
 # ── Mock Backend ──────────────────────────────────────────────────────
-
-
 class MockBackend(DanfossBackend):
     """Mock backend for testing coordinator and entity logic.
 
@@ -138,8 +141,6 @@ def mock_backend(hass):
 
 
 # ── Room subentry data helpers ────────────────────────────────────────
-
-
 def make_subentry_data(
     room_name: str = "Living Room",
     trv_ids: list[str] | None = None,
@@ -179,9 +180,45 @@ def single_trv_subentry_data():
     return make_subentry_data(trv_ids=["trv_1"])
 
 
+# ── Room setup helpers ────────────────────────────────────────────────
+async def setup_room(
+    hass, mock_backend, subentry_data, initial: float = 20.0
+) -> tuple[RoomCoordinator, list[float | None]]:
+    """Set up a room whose TRVs report `initial` and record target updates.
+
+    Returns the coordinator and a list that receives `target_temperature`
+    on every state notification after setup. The caller must tear down
+    (or use the `make_room` fixture)
+    """
+    coord = RoomCoordinator(hass, mock_backend, subentry_data)
+    await coord.async_setup()
+    for trv in coord.trv_ids:
+        mock_backend.fire_state_update(
+            trv, make_trv_state(trv, occupied_heating_setpoint=initial)
+        )
+    await hass.async_block_till_done()
+    seen: list[float | None] = []
+    coord.register_state_callback(lambda s: seen.append(s.target_temperature))
+    return coord, seen
+
+
+@pytest.fixture
+async def make_room(hass, mock_backend):
+    """Factory for set-up rooms; all are torn down after the test."""
+    rooms: list[RoomCoordinator] = []
+
+    async def _make(subentry_data, initial: float = 20.0):
+        coord, seen = await setup_room(hass, mock_backend, subentry_data, initial)
+        rooms.append(coord)
+        return coord, seen
+
+    yield _make
+
+    for coord in rooms:
+        await coord.async_teardown()
+
+
 # ── Coordinator fixtures ──────────────────────────────────────────────
-
-
 @pytest.fixture
 def coordinator(hass, mock_backend, subentry_data):
     """Create a RoomCoordinator (not yet set up)."""
@@ -195,8 +232,6 @@ def single_trv_coordinator(hass, mock_backend, single_trv_subentry_data):
 
 
 # ── TRVState factory ──────────────────────────────────────────────────
-
-
 def make_trv_state(
     entity_id: str = "trv_1",
     local_temperature: float | None = 21.0,
@@ -227,8 +262,6 @@ def make_trv_state(
 
 
 # ── Config entry helpers ──────────────────────────────────────────────
-
-
 def make_config_entry_data(
     backend: str = BACKEND_Z2M,
     mqtt_base_topic: str = "zigbee2mqtt",
@@ -248,3 +281,28 @@ def device_info_value(device_info, key: str):
     if hasattr(device_info, key):
         return getattr(device_info, key)
     return device_info[key]
+
+
+# ── Time / setpoint helpers ───────────────────────────────────────────
+async def advance_time(hass, seconds: float) -> None:
+    """Fire timers scheduled up to `seconds` from now and let tasks run.
+
+    Timers re-scheduled by a fired callback need another call.
+    """
+    async_fire_time_changed_exact(hass, dt_util.utcnow() + timedelta(seconds=seconds))
+    await hass.async_block_till_done()
+
+
+async def flush_setpoint_writes(hass) -> None:
+    """Let the setpoint write debounce fire."""
+    await advance_time(hass, SETPOINT_WRITE_DEBOUNCE + 0.1)
+
+
+def report_setpoint(mock_backend, trv, value, source=None) -> None:
+    """Simulate a TRV state report with the given setpoint."""
+    mock_backend.fire_state_update(
+        trv,
+        make_trv_state(
+            trv, occupied_heating_setpoint=value, setpoint_change_source=source
+        ),
+    )

@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import time
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from conftest import make_subentry_data, make_trv_state
+from conftest import (
+    advance_time,
+    flush_setpoint_writes,
+    make_subentry_data,
+    make_trv_state,
+    report_setpoint,
+    setup_room,
+)
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
 
 from custom_components.danfoss_ally_gateway.const import (
@@ -14,14 +22,19 @@ from custom_components.danfoss_ally_gateway.const import (
     SCHEDULE_MODE_MANUAL,
     SCHEDULE_MODE_SCHEDULE,
     SCHEDULE_MODE_SCHEDULE_PREHEAT,
+    SETPOINT_PENDING_TIMEOUT,
     SETPOINT_SOURCE_MANUAL,
     SETPOINT_TYPE_USER,
+    SETPOINT_WRITE_DEBOUNCE,
     WINDOW_OPEN_DETECTED,
     WINDOW_OPEN_EXTERNAL_OPEN,
 )
 from custom_components.danfoss_ally_gateway.coordinator import (
     RoomCoordinator,
     RoomState,
+)
+from custom_components.danfoss_ally_gateway.coordinator.setpoint import (
+    SetpointDelegate,
 )
 from custom_components.danfoss_ally_gateway.schedule import (
     DaySchedule,
@@ -470,6 +483,7 @@ class TestSetpointCoordination:
         await coord.async_setup()
 
         await coord.async_set_room_temperature(23.0)
+        await flush_setpoint_writes(hass)
 
         assert mock_backend.async_set_occupied_heating_setpoint.call_count == 2
         calls = mock_backend.async_set_occupied_heating_setpoint.call_args_list
@@ -479,9 +493,313 @@ class TestSetpointCoordination:
         await coord.async_teardown()
 
 
+# ── Setpoint guard helpers ────────────────────────────────────────────
+def _writes(mock_backend) -> list[tuple]:
+    return [
+        c.args for c in mock_backend.async_set_occupied_heating_setpoint.call_args_list
+    ]
+
+
+# ── Setpoint Debounce ─────────────────────────────────────────────────
+
+
+class TestSetpointDebounce:
+    """Test for setpoint write debounce and deduplication logic."""
+
+    async def test_rapid_changes_single_write(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, seen = await make_room(subentry_data, initial=22.5)
+        values = [19.5, 18.5, 17.0, 21.5, 20.0, 23.5]
+        for v in values:
+            await coord.async_set_room_temperature(v)
+
+        assert seen == values  # display follows every tap
+        mock_backend.async_set_occupied_heating_setpoint.assert_not_called()
+
+        await flush_setpoint_writes(hass)
+        assert _writes(mock_backend) == [("trv_1", 23.5), ("trv_2", 23.5)]
+
+    async def test_no_write_before_debounce(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await advance_time(hass, SETPOINT_WRITE_DEBOUNCE - 0.5)
+        mock_backend.async_set_occupied_heating_setpoint.assert_not_called()
+        await flush_setpoint_writes(hass)
+        assert len(_writes(mock_backend)) == 2
+
+    async def test_teardown_flushes_queued_write(
+        self, hass, mock_backend, subentry_data
+    ):
+        coord, _ = await setup_room(hass, mock_backend, subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await coord.async_teardown()
+        assert _writes(mock_backend) == [("trv_1", 22.0), ("trv_2", 22.0)]
+        assert coord._unsub_write_debounce is None
+        assert coord._unsub_pending_timeout is None
+
+    async def test_dial_during_debounce_cancels_queued_write(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        report_setpoint(mock_backend, "trv_2", 19.0, SETPOINT_SOURCE_MANUAL)
+        await hass.async_block_till_done()
+        await flush_setpoint_writes(hass)
+
+        mock_backend.async_set_occupied_heating_setpoint.assert_not_called()
+        mock_backend.async_send_setpoint_command.assert_called_once_with(
+            "trv_1", 19.0, SETPOINT_TYPE_USER
+        )
+        assert coord.state.target_temperature == 19.0
+
+
+# ── Pending Setpoint Guard ────────────────────────────────────────────
+
+
+class TestPendingSetpointGuard:
+    """Tests for pending setpoint guard logic."""
+
+    async def test_stale_report_ignored(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(21.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 20.0)
+        await hass.async_block_till_done()
+        assert coord.state.target_temperature == 21.0
+
+    async def test_confirmation_keeps_guard(
+        self,
+        hass,
+        mock_backend,
+        subentry_data,
+        make_room,
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(21.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 21.0)
+        await hass.async_block_till_done()
+        assert coord.state.target_temperature == 21.0
+        assert coord._pending_setpoint is not None
+
+    async def test_late_replay_after_confirmation_ignored(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, seen = await make_room(subentry_data, initial=22.5)
+        for v in (19.5, 23.5):
+            await coord.async_set_room_temperature(v)
+        await flush_setpoint_writes(hass)
+        count = len(seen)
+
+        for v in (23.5, 22.5, 19.5, 23.5, 19.5):  # confirm, then replays
+            report_setpoint(mock_backend, "trv_1", v)
+            await hass.async_block_till_done()
+
+        assert coord.state.target_temperature == 23.5
+        assert all(t == 23.5 for t in seen[count:])
+
+    async def test_new_value_clears_guard(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0)
+        report_setpoint(mock_backend, "trv_1", 18.0, 1)  # e.g. schedule transition
+        await hass.async_block_till_done()
+        assert coord.state.target_temperature == 18.0
+        assert coord._pending_setpoint is None
+
+    async def test_stale_report_between_publishes(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, seen = await make_room(subentry_data)
+
+        async def _stale_on_first(trv_id, temperature):
+            if trv_id == "trv_1":
+                report_setpoint(mock_backend, "trv_1", 20.0)
+
+        mock_backend.async_set_occupied_heating_setpoint = AsyncMock(
+            side_effect=_stale_on_first
+        )
+        await coord.async_set_room_temperature(21.0)
+        await flush_setpoint_writes(hass)
+        assert coord.state.target_temperature == 21.0
+        assert 20.0 not in seen
+
+    async def test_dial_on_second_trv_not_flipped_by_first(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, seen = await make_room(subentry_data)
+        report_setpoint(mock_backend, "trv_2", 22.0, SETPOINT_SOURCE_MANUAL)
+        assert coord.state.target_temperature == 22.0  # synchronous
+        await hass.async_block_till_done()
+
+        report_setpoint(mock_backend, "trv_1", 20.0)  # forward not yet applied
+        await hass.async_block_till_done()
+        assert coord.state.target_temperature == 22.0
+        assert 20.0 not in seen
+
+    async def test_teardown_cancels_timers(self, hass, mock_backend, subentry_data):
+        coord, seen = await setup_room(hass, mock_backend, subentry_data)
+        await coord.async_set_room_temperature(21.0)
+        await flush_setpoint_writes(hass)
+        await coord.async_teardown()
+        count = len(seen)
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)
+        assert coord._unsub_pending_timeout is None
+        assert len(seen) == count
+
+
+# ── Setpoint Re-check ─────────────────────────────────────────────────
+
+
+class TestSetpointRecheck:
+    """Tests for setpoint re-check logic."""
+
+    async def test_all_confirmed_no_resend(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0)
+        report_setpoint(mock_backend, "trv_2", 22.0)
+        await hass.async_block_till_done()
+
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)
+        assert len(_writes(mock_backend)) == 2  # no re-send
+        assert coord._pending_setpoint is None
+
+    async def test_mismatched_trv_resent_once(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0)  # trv_2 stays at 20.0
+        await hass.async_block_till_done()
+
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)
+        assert _writes(mock_backend)[2:] == [("trv_2", 22.0)]
+        assert coord._pending_setpoint is not None
+        assert coord._pending_setpoint.recheck is True
+
+        report_setpoint(mock_backend, "trv_2", 22.0)
+        await hass.async_block_till_done()
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)
+        assert len(_writes(mock_backend)) == 3
+        assert coord._pending_setpoint is None
+        assert coord.state.target_temperature == 22.0
+
+    async def test_gives_up_after_recheck(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, seen = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        # Neither TRV ever reaches 22.0
+
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)  # re-send
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)  # give up
+
+        assert len(_writes(mock_backend)) == 4  # 2 initial + 2 re-send
+        assert coord._pending_setpoint is None
+        assert coord.state.target_temperature == 20.0  # TRV reality
+        assert seen[-1] == 20.0
+
+    async def test_new_input_resets_recheck(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)  # re-send
+        assert coord._pending_setpoint.recheck is True
+
+        await coord.async_set_room_temperature(23.0)
+        assert coord._pending_setpoint.recheck is False
+
+
+# ── Own Echo Detection ────────────────────────────────────────────────
+
+
+class TestOwnEchoDetection:
+    """Tests for own echo detection and deduplication."""
+
+    async def test_manual_marked_confirmation_not_forwarded(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0, SETPOINT_SOURCE_MANUAL)
+        report_setpoint(mock_backend, "trv_2", 22.0, SETPOINT_SOURCE_MANUAL)
+        await hass.async_block_till_done()
+        mock_backend.async_send_setpoint_command.assert_not_called()
+        assert coord.state.target_temperature == 22.0
+
+    async def test_forwarded_value_not_bounced_back(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        report_setpoint(mock_backend, "trv_2", 22.0, SETPOINT_SOURCE_MANUAL)  # dial
+        await hass.async_block_till_done()
+        mock_backend.async_send_setpoint_command.assert_called_once_with(
+            "trv_1", 22.0, SETPOINT_TYPE_USER
+        )
+        report_setpoint(mock_backend, "trv_1", 22.0, SETPOINT_SOURCE_MANUAL)  # echo
+        await hass.async_block_till_done()
+        assert mock_backend.async_send_setpoint_command.call_count == 1
+
+    async def test_echo_consumed_then_real_dial_forwarded(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0, SETPOINT_SOURCE_MANUAL)  # echo
+        await hass.async_block_till_done()
+        report_setpoint(mock_backend, "trv_1", 23.0, SETPOINT_SOURCE_MANUAL)  # dial
+        await hass.async_block_till_done()
+        mock_backend.async_send_setpoint_command.assert_called_once_with(
+            "trv_2", 23.0, SETPOINT_TYPE_USER
+        )
+
+    async def test_single_trv_echo_skips_coordination(
+        self, hass, mock_backend, single_trv_subentry_data, make_room
+    ):
+        coord, _ = await make_room(single_trv_subentry_data)
+        with patch.object(
+            coord, "_async_check_setpoint_coordination", AsyncMock()
+        ) as check:
+            await coord.async_set_room_temperature(22.0)
+            await flush_setpoint_writes(hass)
+            report_setpoint(mock_backend, "trv_1", 22.0, SETPOINT_SOURCE_MANUAL)
+            await hass.async_block_till_done()
+            check.assert_not_called()
+
+    async def test_resend_is_recorded_as_echo(
+        self, hass, mock_backend, subentry_data, make_room
+    ):
+        coord, _ = await make_room(subentry_data)
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0)
+        await hass.async_block_till_done()
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)  # re-send to trv_2
+
+        report_setpoint(mock_backend, "trv_2", 22.0, SETPOINT_SOURCE_MANUAL)
+        await hass.async_block_till_done()
+        mock_backend.async_send_setpoint_command.assert_not_called()
+
+
 # ── Power Cycle Detection ─────────────────────────────────────────────
-
-
 class TestPowerCycleDetection:
     """Tests for power-cycle detection and schedule recovery."""
 
@@ -1668,6 +1986,7 @@ class TestRemoteClimateSync:
         # Now change the remote climate setpoint
         mock_backend.async_set_occupied_heating_setpoint.reset_mock()
         hass.states.async_set("climate.remote", "heat", {"temperature": 23.0})
+        await flush_setpoint_writes(hass)
         await hass.async_block_till_done()
 
         # Should write 23.0 to both TRVs
@@ -1702,6 +2021,7 @@ class TestRemoteClimateSync:
             "heat_cool",
             {"target_temp_low": 23.5, "target_temp_high": 26.0},
         )
+        await flush_setpoint_writes(hass)
         await hass.async_block_till_done()
 
         # Should write 23.5 to TRVs
@@ -1774,6 +2094,7 @@ class TestRemoteClimateSync:
         await coord.async_setup()
 
         await coord.async_set_room_temperature(23.0)
+        await flush_setpoint_writes(hass)
         await hass.async_block_till_done()
 
         # TRVs should be written
@@ -1794,6 +2115,7 @@ class TestRemoteClimateSync:
 
         # Set room temp (this syncs to remote and sets suppression window)
         await coord.async_set_room_temperature(23.0)
+        await flush_setpoint_writes(hass)
         await hass.async_block_till_done()
 
         # Now simulate the remote climate echoing back the same temp
@@ -1857,6 +2179,7 @@ class TestRemoteClimateSync:
 
         # async_set_room_temperature should work without remote climate
         await coord.async_set_room_temperature(23.0)
+        await flush_setpoint_writes(hass)
         assert mock_backend.async_set_occupied_heating_setpoint.call_count == 2
 
         # No climate service calls should have been made
@@ -2214,8 +2537,44 @@ class TestSetpointExceptionHandling:
         )
 
         await coord.async_set_room_temperature(23.0)
+        await flush_setpoint_writes(hass)
 
         assert "Failed to set setpoint on TRV" in caplog.text
         # _programmatic should be reset to False after the exception
         assert coord._setpoint.is_programmatic is False
         await coord.async_teardown()
+
+
+# ── Setpoint Delegate Echo Detection ──────────────────────────────────
+class TestSetpointDelegateEcho:
+    """Tests for setpoint delegate echo detection and deduplication."""
+
+    def _delegate(self, hass, mock_backend):
+        return SetpointDelegate(hass, mock_backend, "Room", ["trv_1", "trv_2"], "")
+
+    def test_match_within_tolerance(self, hass, mock_backend):
+        d = self._delegate(hass, mock_backend)
+        d._record_write("trv_1", 22.0)
+        assert d.consume_own_echo("trv_1", 22.04)
+
+    def test_consumed_once(self, hass, mock_backend):
+        d = self._delegate(hass, mock_backend)
+        d._record_write("trv_1", 22.0)
+        assert d.consume_own_echo("trv_1", 22.0)
+        assert not d.consume_own_echo("trv_1", 22.0)
+
+    def test_per_trv(self, hass, mock_backend):
+        d = self._delegate(hass, mock_backend)
+        d._record_write("trv_1", 22.0)
+        assert not d.consume_own_echo("trv_2", 22.0)
+
+    def test_expired_entries_pruned(self, hass, mock_backend):
+        d = self._delegate(hass, mock_backend)
+        d._record_write("trv_1", 22.0)
+        future = time.monotonic() + SETPOINT_PENDING_TIMEOUT + 1
+        with patch(
+            "custom_components.danfoss_ally_gateway.coordinator.setpoint.time.monotonic",
+            return_value=future,
+        ):
+            assert not d.consume_own_echo("trv_1", 22.0)
+        assert "trv_1" not in d._recent_writes

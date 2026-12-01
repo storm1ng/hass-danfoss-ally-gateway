@@ -21,6 +21,7 @@ from custom_components.danfoss_ally_gateway.const import (
     SCHEDULE_MODE_SCHEDULE,
     SCHEDULE_MODE_SCHEDULE_PREHEAT,
 )
+from tests.conftest import flush_setpoint_writes
 
 
 class TestClimateEntityCreation:
@@ -133,6 +134,7 @@ class TestClimateEntityState:
         entity = create_room_entities(coord, "entry1", "sub1")[0]
 
         await entity.async_set_temperature(**{ATTR_TEMPERATURE: 23.0})
+        await flush_setpoint_writes(hass)
 
         assert mock_backend.async_set_occupied_heating_setpoint.call_count == 2
         await coord.async_teardown()
