@@ -71,6 +71,7 @@ REMOTE_CLIMATE_SUPPRESS_SECONDS: Final = 3.0  # Anti-echo suppression window
 SETPOINT_PENDING_TIMEOUT: Final = (
     60.0  # Seconds to ignore stale TRV setpoints after a write
 )
+SETPOINT_WRITE_DEBOUNCE: Final = 2.0  # Seconds to coalesce rapid setpoint changes
 SETPOINT_MATCH_TOLERANCE: Final = 0.05  # °C tolerance when comparing setpoints
 
 # ── Time sync ──────────────────────────────────────────────────────────

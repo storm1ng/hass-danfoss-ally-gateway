@@ -75,7 +75,7 @@ class SetpointDelegate:
             self._recent_writes.pop(trv_id, None)
 
     def consume_own_echo(self, trv_id: str, value: float) -> bool:
-        """Return True fi `value` confirms a recent write to `trv_id`
+        """Return True if `value` confirms a recent write to `trv_id`
 
         A matching entry is consumed so each write matches one confirmation.
         Expired entries are pruned.
@@ -152,11 +152,29 @@ class SetpointDelegate:
         _LOGGER.debug(
             "Setting room '%s' temperature to %.1f°C", self._room_name, temperature
         )
+        await self._async_write_setpoint(self._trv_ids, temperature)
+        await self._async_sync_remote_climate(temperature)
 
+    async def async_resend_setpoint(
+        self, trv_ids: list[str], temperature: float
+    ) -> None:
+        """Re-send the room setpoint to TRVs that did not reach it."""
+        _LOGGER.debug(
+            "Re-sending %.1f°C to %s in room '%s'",
+            temperature,
+            trv_ids,
+            self._room_name,
+        )
+        await self._async_write_setpoint(trv_ids, temperature)
+
+    async def _async_write_setpoint(
+        self, trv_ids: list[str], temperature: float
+    ) -> None:
+        """Write OccupiedHeatingSetpoint to given TRVs."""
         async with self._lock:
             self._programmatic = True
             try:
-                for trv_id in self._trv_ids:
+                for trv_id in trv_ids:
                     self._record_write(trv_id, temperature)
                     try:
                         await self._backend.async_set_occupied_heating_setpoint(
@@ -166,8 +184,6 @@ class SetpointDelegate:
                         _LOGGER.exception("Failed to set setpoint on TRV %s", trv_id)
             finally:
                 self._programmatic = False
-
-        await self._async_sync_remote_climate(temperature)
 
     # ── Remote climate helpers ────────────────────────────────────────
 
