@@ -67,6 +67,7 @@ class SetpointDelegate:
         self._recent_writes.setdefault(trv_id, []).append(
             (value, time.monotonic() + SETPOINT_PENDING_TIMEOUT)
         )
+        _LOGGER.debug("Recorded write %s -> %.1f", trv_id, value)
 
     def _store_writes(self, trv_id: str, entries: list[tuple[float, float]]) -> None:
         if entries:

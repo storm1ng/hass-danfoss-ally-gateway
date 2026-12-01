@@ -370,6 +370,21 @@ class RoomCoordinator:
                 )
                 self.state.target_temperature = new_setpoint
 
+        _LOGGER.debug(
+            "ROOM '%s' TRV %s report: setpoint %s -> %s, source=%r, "
+            "echo=%s, manual=%s, pending=%s, target=%s, recent_writes=%s",
+            self._room_name,
+            trv_id,
+            old_state.occupied_heating_setpoint if old_state else None,
+            trv_state.occupied_heating_setpoint,
+            trv_state.setpoint_change_source,
+            locals().get("own_echo"),
+            is_manual_change,
+            self._pending_setpoint,
+            self.state.target_temperature,
+            self._setpoint._recent_writes.get(trv_id),
+        )
+
         # Update aggregated room state
         self._update_room_state()
 
@@ -430,6 +445,13 @@ class RoomCoordinator:
                 )
 
         self._notify_state_update()
+
+        _LOGGER.debug(
+            "Room '%s' notify target=%s pending=%s",
+            self._room_name,
+            self.state.target_temperature,
+            self._pending_setpoint,
+        )
 
     def _update_room_state(self) -> None:
         """Recalculate aggregated room state from TRV states."""
