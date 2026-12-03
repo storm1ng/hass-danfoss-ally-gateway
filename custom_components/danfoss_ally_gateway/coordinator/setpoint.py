@@ -63,7 +63,7 @@ class SetpointDelegate:
         return time.monotonic() < self._remote_suppress_until
 
     def _record_write(self, trv_id: str, value: float) -> None:
-        """Remember that `value` was sent to `trv_id`"""
+        """Remember that `value` was sent to `trv_id`."""
         self._recent_writes.setdefault(trv_id, []).append(
             (value, time.monotonic() + SETPOINT_PENDING_TIMEOUT)
         )
@@ -76,7 +76,7 @@ class SetpointDelegate:
             self._recent_writes.pop(trv_id, None)
 
     def consume_own_echo(self, trv_id: str, value: float) -> bool:
-        """Return True if `value` confirms a recent write to `trv_id`
+        """Return True if `value` confirms a recent write to `trv_id`.
 
         A matching entry is consumed so each write matches one confirmation.
         Expired entries are pruned.

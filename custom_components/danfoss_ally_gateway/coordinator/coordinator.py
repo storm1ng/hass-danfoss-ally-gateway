@@ -299,7 +299,7 @@ class RoomCoordinator:
         self._schedule.cancel_timer()
         self._clear_pending_setpoint()
 
-        # Flush a manual setpoint write so the user's last change is not lost
+        # Flush a queued setpoint write so the user's last change is not lost
         queued = self._cancel_write_debounce()
         if queued is not None:
             try:
@@ -357,33 +357,18 @@ class RoomCoordinator:
             )
 
             # A real dial change supersedes a queued (not yet sent) UI change
+            # and starts a new pending setpoint for the dial value:
+            # - multi-TRV: stale reports from TRVs that have not yet received
+            #   the forwarded setpoint are ignored
+            # - single TRV: an older pending UI value is replaced so the
+            #   re-check doesn't override the dial
             if is_manual_change:
                 self._cancel_write_debounce()
-
-            # Manual dial change in a multi-TRV room: show the new value right
-            # away and guard against stale reports from TRVs that have not yet
-            # received the forwarded setpoint.
-            if is_manual_change and len(self._trv_ids) > 1:
                 self._begin_pending_setpoint(
                     new_setpoint,
                     {trv_id: old_state.occupied_heating_setpoint},
                 )
                 self.state.target_temperature = new_setpoint
-
-        _LOGGER.debug(
-            "ROOM '%s' TRV %s report: setpoint %s -> %s, source=%r, "
-            "echo=%s, manual=%s, pending=%s, target=%s, recent_writes=%s",
-            self._room_name,
-            trv_id,
-            old_state.occupied_heating_setpoint if old_state else None,
-            trv_state.occupied_heating_setpoint,
-            trv_state.setpoint_change_source,
-            locals().get("own_echo"),
-            is_manual_change,
-            self._pending_setpoint,
-            self.state.target_temperature,
-            self._setpoint._recent_writes.get(trv_id),
-        )
 
         # Update aggregated room state
         self._update_room_state()
@@ -445,13 +430,6 @@ class RoomCoordinator:
                 )
 
         self._notify_state_update()
-
-        _LOGGER.debug(
-            "Room '%s' notify target=%s pending=%s",
-            self._room_name,
-            self.state.target_temperature,
-            self._pending_setpoint,
-        )
 
     def _update_room_state(self) -> None:
         """Recalculate aggregated room state from TRV states."""
@@ -583,7 +561,7 @@ class RoomCoordinator:
 
     @callback
     def _accept_reported_setpoint(self, trv_id: str, value: float) -> bool:
-        """Return True if a reported TRV setpoint should update to room target."""
+        """Return True if a reported TRV setpoint should update the room target."""
         pending = self._pending_setpoint
         if pending is None:
             return True

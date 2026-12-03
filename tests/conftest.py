@@ -31,8 +31,9 @@ from custom_components.danfoss_ally_gateway.const import (
 )
 from custom_components.danfoss_ally_gateway.coordinator import RoomCoordinator
 
-
 # ── Mock Backend ──────────────────────────────────────────────────────
+
+
 class MockBackend(DanfossBackend):
     """Mock backend for testing coordinator and entity logic.
 
@@ -141,6 +142,8 @@ def mock_backend(hass):
 
 
 # ── Room subentry data helpers ────────────────────────────────────────
+
+
 def make_subentry_data(
     room_name: str = "Living Room",
     trv_ids: list[str] | None = None,
@@ -181,6 +184,8 @@ def single_trv_subentry_data():
 
 
 # ── Room setup helpers ────────────────────────────────────────────────
+
+
 async def setup_room(
     hass, mock_backend, subentry_data, initial: float = 20.0
 ) -> tuple[RoomCoordinator, list[float | None]]:
@@ -188,7 +193,7 @@ async def setup_room(
 
     Returns the coordinator and a list that receives `target_temperature`
     on every state notification after setup. The caller must tear down
-    (or use the `make_room` fixture)
+    (or use the `make_room` fixture).
     """
     coord = RoomCoordinator(hass, mock_backend, subentry_data)
     await coord.async_setup()
@@ -219,6 +224,8 @@ async def make_room(hass, mock_backend):
 
 
 # ── Coordinator fixtures ──────────────────────────────────────────────
+
+
 @pytest.fixture
 def coordinator(hass, mock_backend, subentry_data):
     """Create a RoomCoordinator (not yet set up)."""
@@ -232,6 +239,8 @@ def single_trv_coordinator(hass, mock_backend, single_trv_subentry_data):
 
 
 # ── TRVState factory ──────────────────────────────────────────────────
+
+
 def make_trv_state(
     entity_id: str = "trv_1",
     local_temperature: float | None = 21.0,
@@ -262,6 +271,8 @@ def make_trv_state(
 
 
 # ── Config entry helpers ──────────────────────────────────────────────
+
+
 def make_config_entry_data(
     backend: str = BACKEND_Z2M,
     mqtt_base_topic: str = "zigbee2mqtt",
@@ -284,6 +295,8 @@ def device_info_value(device_info, key: str):
 
 
 # ── Time / setpoint helpers ───────────────────────────────────────────
+
+
 async def advance_time(hass, seconds: float) -> None:
     """Fire timers scheduled up to `seconds` from now and let tasks run.
 

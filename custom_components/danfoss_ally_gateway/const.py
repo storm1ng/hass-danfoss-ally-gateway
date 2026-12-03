@@ -68,9 +68,7 @@ LOAD_BALANCE_DISABLED_VALUE: Final = -8000
 
 # ── Remote climate sync ────────────────────────────────────────────────
 REMOTE_CLIMATE_SUPPRESS_SECONDS: Final = 3.0  # Anti-echo suppression window
-SETPOINT_PENDING_TIMEOUT: Final = (
-    60.0  # Seconds to ignore stale TRV setpoints after a write
-)
+SETPOINT_PENDING_TIMEOUT: Final = 60.0  # Stale-report window after a write (s).
 SETPOINT_WRITE_DEBOUNCE: Final = 2.0  # Seconds to coalesce rapid setpoint changes
 SETPOINT_MATCH_TOLERANCE: Final = 0.05  # °C tolerance when comparing setpoints
 

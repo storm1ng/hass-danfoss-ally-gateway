@@ -504,7 +504,7 @@ def _writes(mock_backend) -> list[tuple]:
 
 
 class TestSetpointDebounce:
-    """Test for setpoint write debounce and deduplication logic."""
+    """Tests for setpoint write debounce."""
 
     async def test_rapid_changes_single_write(
         self, hass, mock_backend, subentry_data, make_room
@@ -725,12 +725,30 @@ class TestSetpointRecheck:
         await coord.async_set_room_temperature(23.0)
         assert coord._pending_setpoint.recheck is False
 
+    async def test_single_trv_dial_back_not_overridden(
+        self, hass, mock_backend, single_trv_subentry_data, make_room
+    ):
+        """A dial turn back to the old value must win over the pending UI value."""
+        coord, _ = await make_room(single_trv_subentry_data)  # TRV at 20.0
+        await coord.async_set_room_temperature(22.0)
+        await flush_setpoint_writes(hass)
+        report_setpoint(mock_backend, "trv_1", 22.0)
+        await hass.async_block_till_done()
+
+        report_setpoint(mock_backend, "trv_1", 20.0, SETPOINT_SOURCE_MANUAL)  # dial
+        await hass.async_block_till_done()
+        assert coord.state.target_temperature == 20.0
+
+        await advance_time(hass, SETPOINT_PENDING_TIMEOUT + 1)
+        assert _writes(mock_backend) == [("trv_1", 22.0)]  # no re-send of 22
+        assert coord.state.target_temperature == 20.0
+
 
 # ── Own Echo Detection ────────────────────────────────────────────────
 
 
 class TestOwnEchoDetection:
-    """Tests for own echo detection and deduplication."""
+    """Tests for own echo detection."""
 
     async def test_manual_marked_confirmation_not_forwarded(
         self, hass, mock_backend, subentry_data, make_room
@@ -2547,7 +2565,7 @@ class TestSetpointExceptionHandling:
 
 # ── Setpoint Delegate Echo Detection ──────────────────────────────────
 class TestSetpointDelegateEcho:
-    """Tests for setpoint delegate echo detection and deduplication."""
+    """Tests for setpoint delegate echo detection."""
 
     def _delegate(self, hass, mock_backend):
         return SetpointDelegate(hass, mock_backend, "Room", ["trv_1", "trv_2"], "")

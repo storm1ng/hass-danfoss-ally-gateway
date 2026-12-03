@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
-from conftest import device_info_value
+from conftest import device_info_value, flush_setpoint_writes, report_setpoint
 from homeassistant.components.climate.const import (
     PRESET_NONE,
     ClimateEntityFeature,
@@ -24,7 +24,6 @@ from custom_components.danfoss_ally_gateway.const import (
     SCHEDULE_MODE_SCHEDULE_PREHEAT,
     SETPOINT_SOURCE_MANUAL,
 )
-from tests.conftest import flush_setpoint_writes, report_setpoint
 
 
 class TestClimateEntityCreation:
