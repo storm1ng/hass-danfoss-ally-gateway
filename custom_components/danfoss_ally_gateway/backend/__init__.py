@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 
 @dataclass
@@ -217,7 +218,9 @@ class DanfossBackend(abc.ABC):
             day_of_week: ZCL day-of-week bitmask (single day).
 
         Returns:
-            List of (minutes_since_midnight, setpoint_x100) or None on error.
+            List of (minutes_since_midnight, setpoint_x100)
+            - [] means the day was confirmed empty
+            - None means the result is unknown (unsupported, timed out or failed).
         """
 
     @abc.abstractmethod
@@ -241,3 +244,7 @@ class DanfossBackend(abc.ABC):
         ``"invalid_clock_information,low_battery"``), ``"ok"`` when no errors
         are active, or ``None`` if the value is unavailable.
         """
+
+
+class ScheduleNotSupportedError(HomeAssistantError):
+    """The backend/device cannot store a weekly schedule."""
