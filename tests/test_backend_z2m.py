@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.helpers import issue_registry as ir
 
-from custom_components.danfoss_ally_gateway.backend import TRVState
+from custom_components.danfoss_ally_gateway.backend import (
+    ScheduleNotSupportedError,
+    TRVState,
+)
 from custom_components.danfoss_ally_gateway.backend.z2m import (
+    _Z2M_SCHEDULE_KEYS,
     Z2MBackend,
+    _dow_to_key,
+    _format_z2m_day,
     _parse_bool,
     _parse_setpoint_change_source,
     _parse_trv_state,
     _parse_window_open,
+    _parse_z2m_day,
 )
 from custom_components.danfoss_ally_gateway.const import (
+    DOMAIN,
     EXTERNAL_TEMP_DISABLED,
+    SCHEDULE_DOW_ALL,
     Z2M_ATTR_EXTERNAL_MEASURED_ROOM_SENSOR,
     Z2M_ATTR_EXTERNAL_WINDOW_OPEN,
     Z2M_ATTR_HEAT_AVAILABLE,
@@ -29,6 +41,70 @@ from custom_components.danfoss_ally_gateway.const import (
     Z2M_ATTR_PROGRAMMING_MODE,
     Z2M_ATTR_WINDOW_OPEN_DETECTION,
 )
+
+Z2M_MODULE = "custom_components.danfoss_ally_gateway.backend.z2m"
+BRIDGE_DEVICES = "zigbee2mqtt/bridge/devices"
+TRV_TOPIC = "zigbee2mqtt/trv1"
+
+
+def _capture_mqtt(mock_mqtt) -> dict[str, Any]:
+    """Make mqtt.async_subscribe record its callbacks by topic."""
+    handlers: dict[str, Any] = {}
+
+    async def _subscribe(hass, topic, callback):
+        handlers[topic] = callback
+        return MagicMock()
+
+    mock_mqtt.async_subscribe = _subscribe
+    mock_mqtt.async_publish = AsyncMock()
+    return handlers
+
+
+def _msg(topic: str, payload: Any) -> MagicMock:
+    msg = MagicMock()
+    msg.topic = topic
+    msg.payload = json.dumps(payload)
+    return msg
+
+
+def _bridge_devices(name: str = "trv1", schedule: bool = True) -> list[dict]:
+    """Minimal zigbee2mqtt/bridge/devices payload."""
+    exposes: list[dict] = [
+        {
+            "type": "numeric",
+            "name": "local_temperature",
+            "property": "local_temperature",
+        }
+    ]
+    if schedule:
+        exposes += [
+            {"type": "text", "name": key, "property": key, "access": 7}
+            for key in _Z2M_SCHEDULE_KEYS
+        ]
+    return [
+        {"friendly_name": "Coordinator", "type": "Coordinator", "definition": None},
+        {
+            "friendly_name": name,
+            "definition": {"model": "014G2461", "exposes": exposes},
+        },
+    ]
+
+
+def _published(mock_mqtt) -> list[tuple[str, dict]]:
+    return [
+        (c.args[1], json.loads(c.args[2]))
+        for c in mock_mqtt.async_publish.call_args_list
+    ]
+
+
+async def _wait_for_read(backend: Z2MBackend, key: str) -> None:
+    """Yield until async_get_weekly_schedule has registered its waiters."""
+    for _ in range(100):
+        if backend._schedule_waiters.get(("trv1", key)):
+            return
+        await asyncio.sleep(0)
+    raise AssertionError(f"read of {key} never started")
+
 
 # ── State Parsing ─────────────────────────────────────────────────────
 
@@ -213,13 +289,11 @@ class TestZ2MLifecycle:
 
     @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
     async def test_setup(self, mock_mqtt, backend):
-        """Setup completes without error and subscribes to bridge events."""
+        """Setup subscribes to bridge events and bridge devices."""
         mock_mqtt.async_subscribe = AsyncMock(return_value=MagicMock())
         await backend.async_setup()
-        # Should subscribe to bridge/event topic
-        mock_mqtt.async_subscribe.assert_called_once()
-        topic = mock_mqtt.async_subscribe.call_args[0][1]
-        assert topic == "zigbee2mqtt/bridge/event"
+        topics = [c.args[1] for c in mock_mqtt.async_subscribe.call_args_list]
+        assert topics == ["zigbee2mqtt/bridge/event", "zigbee2mqtt/bridge/devices"]
 
     @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
     async def test_teardown_clears_state(self, mock_mqtt, backend):
@@ -230,6 +304,14 @@ class TestZ2MLifecycle:
         await backend.async_teardown()
         assert len(backend._trv_states) == 0
         assert len(backend._subscriptions) == 0
+
+    @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
+    async def test_teardown_twice_is_safe(self, mock_mqtt, backend):
+        mock_mqtt.async_subscribe = AsyncMock(return_value=MagicMock())
+        await backend.async_setup()
+        await backend.async_teardown()
+        await backend.async_teardown()
+        assert backend._bridge_device_unsub is None
 
     async def test_base_topic_stripping(self, hass):
         """Trailing slash is stripped from base topic."""
@@ -548,45 +630,6 @@ class TestZ2MSchedule:
         return Z2MBackend(hass, base_topic="zigbee2mqtt")
 
     @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
-    async def test_set_weekly_schedule(self, mock_mqtt, backend):
-        mock_mqtt.async_publish = AsyncMock()
-        transitions = [(0, 2000), (480, 2200)]
-        await backend.async_set_weekly_schedule(
-            "trv1",
-            day_of_week=0x02,  # Monday
-            num_transitions=2,
-            mode=0x01,
-            transitions=transitions,
-        )
-        payload = json.loads(mock_mqtt.async_publish.call_args[0][2])
-        assert "weekly_schedule" in payload
-        ws = payload["weekly_schedule"]
-        assert ws["dayofweek"] == 0x02
-        assert ws["numoftrans"] == 2
-        assert ws["mode"] == 0x01
-        assert len(ws["transitions"]) == 2
-        assert ws["transitions"][0]["transitionTime"] == 0
-        assert ws["transitions"][0]["heatSetpoint"] == 2000
-        assert ws["transitions"][1]["transitionTime"] == 480
-        assert ws["transitions"][1]["heatSetpoint"] == 2200
-
-    @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
-    async def test_get_weekly_schedule(self, mock_mqtt, backend):
-        """Get schedule sends a get request and returns None."""
-        mock_mqtt.async_publish = AsyncMock()
-        result = await backend.async_get_weekly_schedule("trv1", 0x02)
-        assert result is None
-        payload = json.loads(mock_mqtt.async_publish.call_args[0][2])
-        assert "weekly_schedule" in payload
-
-    @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
-    async def test_clear_weekly_schedule(self, mock_mqtt, backend):
-        mock_mqtt.async_publish = AsyncMock()
-        await backend.async_clear_weekly_schedule("trv1")
-        payload = json.loads(mock_mqtt.async_publish.call_args[0][2])
-        assert "clear_weekly_schedule" in payload
-
-    @patch("custom_components.danfoss_ally_gateway.backend.z2m.mqtt")
     async def test_set_programming_mode_schedule_with_preheat(self, mock_mqtt, backend):
         """Mode 3 maps to Z2M string 'schedule_with_preheat'."""
         mock_mqtt.async_publish = AsyncMock()
@@ -640,6 +683,248 @@ class TestZ2MSchedule:
         mock_mqtt.async_publish = AsyncMock()
         result = await backend.async_read_sw_error_code("trv1")
         assert result is None
+
+
+# ── Per-day schedule ──────────────────────────────────────────────────
+
+
+class TestZ2MScheduleFormat:
+    """Pure helpers for the schedule_<day> string format."""
+
+    def test_dow_to_key(self):
+        assert [_dow_to_key(m) for m in SCHEDULE_DOW_ALL] == list(_Z2M_SCHEDULE_KEYS)
+        assert _dow_to_key(0x01) == "schedule_sunday"
+        assert _dow_to_key(0x02) == "schedule_monday"
+        assert _dow_to_key(0x40) == "schedule_saturday"
+
+    @pytest.mark.parametrize("mask", [0x00, 0x03, 0x7F, 0x80])
+    def test_dow_to_key_rejects_non_single_day(self, mask):
+        with pytest.raises(ValueError):
+            _dow_to_key(mask)
+
+    def test_format(self):
+        assert _format_z2m_day([(360, 2100), (1320, 1750)]) == "06:00/21 22:00/17.5"
+        assert _format_z2m_day([(0, 500)]) == "00:00/5"
+        assert _format_z2m_day([]) == ""
+
+    def test_parse(self):
+        assert _parse_z2m_day("06:00/21 22:00/17.5") == [(360, 2100), (1320, 1750)]
+        assert _parse_z2m_day("6:05/21") == [(365, 2100)]
+        assert _parse_z2m_day("  06:00/21  ") == [(360, 2100)]
+        assert _parse_z2m_day("") == []
+
+    @pytest.mark.parametrize("value", ["06:00", "6/21", "06:00/abc", "06:00/-5", "x"])
+    def test_parse_malformed(self, value):
+        assert _parse_z2m_day(value) is None
+
+    def test_round_trip(self):
+        transitions = [(0, 500), (450, 2050), (1439, 1700)]
+        assert _parse_z2m_day(_format_z2m_day(transitions)) == transitions
+
+
+class TestZ2MPerDaySchedule:
+    """schedule_<day> writes, read-back, support detection, repair issue."""
+
+    @pytest.fixture
+    async def z2m(self, hass):
+        """Set-up backend with 'trv1' subscribed; yields (backend, mqtt, handlers)."""
+        with patch(f"{Z2M_MODULE}.mqtt") as mock_mqtt:
+            handlers = _capture_mqtt(mock_mqtt)
+            backend = Z2MBackend(hass, base_topic="zigbee2mqtt")
+            await backend.async_setup()
+            await backend.async_subscribe_trv("trv1")
+            mock_mqtt.async_publish.reset_mock()  # drop the subscribe-time get
+            yield backend, mock_mqtt, handlers
+            await backend.async_teardown()
+
+    @staticmethod
+    def _issue(hass):
+        return ir.async_get(hass).async_get_issue(
+            DOMAIN, "z2m_schedule_unsupported_trv1"
+        )
+
+    # ── support detection ──
+
+    async def test_unknown_support_allows_write(self, z2m):
+        """Before bridge/device arrives, writes go out (Z2M rejects if unknown)"""
+        backend, mock_mqtt, _ = z2m
+        assert backend._schedule_supported("trv1") is None
+        await backend.async_set_weekly_schedule("trv1", 0x02, 1, 0x01, [(360, 2100)])
+        assert mock_mqtt.async_publish.call_count == 1
+
+    async def test_suppoted_device(self, hass, z2m):
+        backend, _, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices()))
+        assert backend._schedule_supported("trv1") is True
+        assert self._issue(hass) is None
+
+    async def test_unsupported_device_raises_and_creates_issue(self, hass, z2m):
+        backend, mock_mqtt, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=False)))
+
+        issue = self._issue(hass)
+        assert issue is not None
+        assert issue.translation_key == "z2m_schedule_unsupported"
+        assert issue.translation_placeholders == {"name": "trv1"}
+
+        with pytest.raises(ScheduleNotSupportedError):
+            await backend.async_set_weekly_schedule(
+                "trv1", 0x02, 1, 0x01, [(320, 2100)]
+            )
+        mock_mqtt.async_publish.assert_not_called()
+
+    async def test_issue_removed_after_z2m_update(self, hass, z2m):
+        _, _, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=False)))
+        assert self._issue(hass) is not None
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=True)))
+        assert self._issue(hass) is None
+
+    async def test_unsupported_warning_logged_once(self, z2m, caplog):
+        _, _, handlers = z2m
+        for _ in range(3):
+            handlers[BRIDGE_DEVICES](
+                _msg(BRIDGE_DEVICES, _bridge_devices(schedule=False))
+            )
+        assert caplog.text.count("does not expose schedule_<day>") == 1
+
+    async def test_unsubscribe_removes_issue(self, hass, z2m):
+        backend, _, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=False)))
+        await backend.async_unsubscribe_trv("trv1")
+        assert self._issue(hass) is None
+
+    async def test_other_devices_and_garbage_ignored(self, hass, z2m):
+        backend, _, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(name="other")))
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, {"not": "a list"}))
+        bad = MagicMock()
+        bad.payload = "{invalid"
+        handlers[BRIDGE_DEVICES](bad)
+        assert backend._schedule_supported("trv1") is None
+        assert backend._schedule_support["other"] is True
+
+    #  write ──
+
+    async def test_set_publishes_day_key(self, z2m):
+        backend, mock_mqtt, _ = z2m
+        await backend.async_set_weekly_schedule(
+            "trv1",
+            day_of_week=0x02,  # Monday
+            num_transitions=2,
+            mode=0x01,
+            transitions=[(0, 2000), (480, 2200)],
+        )
+        assert _published(mock_mqtt) == [
+            ("zigbee2mqtt/trv1/set", {"schedule_monday": "00:00/20 08:00/22"})
+        ]
+
+    async def test_set_empty_day_clears_it(self, z2m):
+        backend, mock_mqtt, _ = z2m
+        await backend.async_set_weekly_schedule("trv1", 0x01, 0, 0x01, [])
+        assert _published(mock_mqtt) == [
+            ("zigbee2mqtt/trv1/set", {"schedule_sunday": ""})
+        ]
+
+    async def test_set_half_degrees(self, z2m):
+        backend, mock_mqtt, _ = z2m
+        await backend.async_set_weekly_schedule("trv1", 0x40, 1, 0x01, [(390, 2150)])
+        assert _published(mock_mqtt) == [
+            ("zigbee2mqtt/trv1/set", {"schedule_saturday": "06:30/21.5"})
+        ]
+
+    # ── read ──
+
+    async def test_get_resolves_on_fresh_value(self, z2m):
+        """A value that difers from the knwon one os the TRV's answer."""
+        backend, mock_mqtt, handlers = z2m
+        backend._trv_states["trv1"] = TRVState(
+            entity_id="trv1", raw={"schedule_monday": "06:00/21"}
+        )
+        task = asyncio.create_task(backend.async_get_weekly_schedule("trv1", 0x02))
+        await _wait_for_read(backend, "schedule_monday")
+
+        handlers[TRV_TOPIC](_msg(TRV_TOPIC, {"schedule_monday": ""}))  # Lost
+
+        assert await task == []
+        assert ("zigbee2mqtt/trv1/get", {"schedule_monday": ""}) in _published(
+            mock_mqtt
+        )
+        assert backend._schedule_waiters == {}
+
+    @patch(f"{Z2M_MODULE}._SCHEDULE_READ_TIMEOUT", 0.05)
+    async def test_get_ignores_optimistic_echo(self, z2m):
+        """Z2M echoes our write; that must not count as the TRV's answer."""
+        backend, _, handlers = z2m
+        await backend.async_set_weekly_schedule("trv1", 0x02, 1, 0x01, [(360, 2100)])
+
+        task = asyncio.create_task(backend.async_get_weekly_schedule("trv1", 0x02))
+        await _wait_for_read(backend, "schedule_monday")
+        handlers[TRV_TOPIC](
+            _msg(TRV_TOPIC, {"schedule_monday": "06:00/21", "local_temperature": 20})
+        )
+        assert not task.done()
+
+        # Timeout -> falls back to the known (written) value, not "empty"
+        assert await task == [(360, 2100)]
+
+    @patch(f"{Z2M_MODULE}._SCHEDULE_READ_TIMEOUT", 0.05)
+    async def test_get_unrelated_message_does_not_resolve(self, z2m):
+        backend, _, handlers = z2m
+        backend._trv_states["trv1"] = TRVState(
+            entity_id="trv1", raw={"schedule_tuesday": "07:00/22"}
+        )
+        task = asyncio.create_task(backend.async_get_weekly_schedule("trv1", 0x04))
+        await _wait_for_read(backend, "schedule_tuesday")
+        handlers[TRV_TOPIC](_msg(TRV_TOPIC, {"local_temperature": 20}))
+        assert await task == [(420, 2200)]
+
+    @patch(f"{Z2M_MODULE}._SCHEDULE_READ_TIMEOUT", 0.05)
+    async def test_get_nothing_known_returns_none(self, z2m):
+        backend, _, _ = z2m
+        assert await backend.async_get_weekly_schedule("trv1", 0x02) is None
+        assert backend._schedule_waiters == {}
+
+    async def test_get_unsupported_returns_none_without_traffic(self, z2m):
+        backend, mock_mqtt, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=False)))
+        assert await backend.async_get_weekly_schedule("trv1", 0x02) is None
+        mock_mqtt.async_publish.assert_not_called()
+
+    async def test_get_malformed_answer_returns_none(self, z2m):
+        backend, _, handlers = z2m
+        task = asyncio.create_task(backend.async_get_weekly_schedule("trv1", 0x02))
+        await _wait_for_read(backend, "schedule_monday")
+        handlers[TRV_TOPIC](_msg(TRV_TOPIC, {"schedule_monday": "garbage"}))
+        assert await task is None
+
+    async def test_teardown_cancels_pending_read(self, z2m):
+        backend, _, _ = z2m
+        task = asyncio.create_task(backend.async_get_weekly_schedule("trv1", 0x02))
+        await _wait_for_read(backend, "schedule_monday")
+        await backend.async_teardown()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    # ── clear ──
+
+    async def test_clear_writes_all_days_empty(self, z2m):
+        backend, mock_mqtt, _ = z2m
+        await backend.async_clear_weekly_schedule("trv1")
+        assert _published(mock_mqtt) == [
+            ("zigbee2mqtt/trv1/set", {key: ""}) for key in _Z2M_SCHEDULE_KEYS
+        ]
+        assert all(
+            backend._schedule_written[("trv1", key)] == "" for key in _Z2M_SCHEDULE_KEYS
+        )
+
+    async def test_clear_unsupported_uses_legacy_key(self, z2m):
+        backend, mock_mqtt, handlers = z2m
+        handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices(schedule=False)))
+        await backend.async_clear_weekly_schedule("trv1")
+        assert _published(mock_mqtt) == [
+            ("zigbee2mqtt/trv1/set", {"clear_weekly_schedule": ""})
+        ]
 
 
 # ── Device Announce Callbacks ─────────────────────────────────────────

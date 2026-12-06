@@ -27,8 +27,10 @@ A [Home Assistant](https://www.home-assistant.io/) custom integration that repla
 
 ## Requirements
 
-- Home Assistant 2025.6.0 or newer
+- Home Assistant 2026.11.0 or newer
 - [Zigbee2MQTT](https://www.zigbee2mqtt.io/) with MQTT integration configured in HA
+   - **Important**: Scheduling needs **Z2M >= 2.14.4**
+   - Due to this change, after the upgrade a room is only programmed by the first helper edit or by the 6h recovery check if the TRV reports an empty schedule.
 - TRVs paired to your Zigbee2MQTT network
 
 ## Installation

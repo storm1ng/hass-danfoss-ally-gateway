@@ -7,15 +7,19 @@ on the Z2M MQTT topic for each device.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 from typing import Any
 
 from homeassistant.components import mqtt
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 
 from ..const import (
+    DOMAIN,
     EXTERNAL_TEMP_DISABLED,
     SETPOINT_TYPE_USER,
     Z2M_ATTR_EXTERNAL_MEASURED_ROOM_SENSOR,
@@ -35,7 +39,7 @@ from ..const import (
     Z2M_ATTR_SETPOINT_CHANGE_SOURCE,
     Z2M_ATTR_WINDOW_OPEN_DETECTION,
 )
-from . import DanfossBackend, TRVState
+from . import DanfossBackend, ScheduleNotSupportedError, TRVState
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +71,20 @@ _SETPOINT_SOURCE_MAP: dict[str, int] = {
     "schedule": 1,
     "externally": 2,
 }
+
+# ZCL DayOfWeek bit order (bit 0 = Sunday)
+_Z2M_DAYS = (
+    "sunday",
+    "monday",
+    "tuesday",
+    "wednesday",
+    "thursday",
+    "friday",
+    "saturday",
+)
+_Z2M_SCHEDULE_KEYS = tuple(f"schedule_{d}" for d in _Z2M_DAYS)
+_Z2M_TRANSITION_RE = re.compile(r"^(\d{1,2}):(\d{2})/(\d+(?:\.\d+)?)$")
+_SCHEDULE_READ_TIMEOUT = 30  # TRV may be asleep
 
 
 def _parse_window_open(value: Any) -> int | None:
@@ -166,6 +184,32 @@ def _parse_trv_state(trv_id: str, payload: dict[str, Any]) -> TRVState:
     )
 
 
+def _dow_to_key(day_of_week: int) -> str:
+    """Single-day ZCL bitmask -> Z2M key (schedule_monday, ...)."""
+    for bit, key in enumerate(_Z2M_SCHEDULE_KEYS):
+        if day_of_week == 1 << bit:
+            return key
+    raise ValueError(f"Expected a single day bitmask, got 0x{day_of_week:02X}")
+
+
+def _format_z2m_day(transitions: list[tuple[int, int]]) -> str:
+    """[(360, 2100)], (1320, 1700)] --> '06:00/21 22:00/17'."""
+    return " ".join(f"{m // 60:02d}:{m % 60:02d}/{sp / 100:g}" for m, sp in transitions)
+
+
+def _parse_z2m_day(value: str) -> list[tuple[int, int]] | None:
+    """'06:00/21 22:00/17' --> [(360, 2100)], (1320, 1700)]."""
+    result: list[tuple[int, int]] = []
+    for token in value.split():
+        match = _Z2M_TRANSITION_RE.match(token)
+        if match is None:
+            return None
+        result.append(
+            (int(match[1]) * 60 + int(match[2]), round(float(match[3]) * 100))
+        )
+    return result
+
+
 class Z2MBackend(DanfossBackend):
     """Zigbee2MQTT MQTT-based backend for Danfoss Ally TRVs.
 
@@ -188,6 +232,16 @@ class Z2MBackend(DanfossBackend):
         self._subscriptions: dict[str, Any] = {}  # trv_id (UUID) -> unsubscribe
         self._trv_states: dict[str, TRVState] = {}  # trv_id (UUID) -> latest state
         self._bridge_event_unsub: Any = None  # bridge/event subscription
+        self._bridge_device_unsub: Any = None
+        # friendly_name -> True/False once bridge/device is received
+        self._schedule_support: dict[str, bool] = {}
+        self._schedule_warned: set[str] = set()
+        # (trv_id, key) ->last value we wrote (Z2M echoes optimistically)
+        self._schedule_written: dict[tuple[str, str], str] = {}
+        # (trv_id, key) -> [(future, baseline_value)]
+        self._schedule_waiters: dict[
+            tuple[str, str], list[tuple[asyncio.Future[str], str | None]]
+        ] = {}
         # UUID <-> Z2M friendly_name mapping
         self._id_to_name: dict[str, str] = {}  # UUID -> friendly_name
         self._name_to_id: dict[str, str] = {}  # friendly_name -> UUID
@@ -248,16 +302,81 @@ class Z2MBackend(DanfossBackend):
             self.hass, bridge_topic, _handle_bridge_event
         )
 
+        @callback
+        def _handle_bridge_devices(msg: mqtt.ReceiveMessage) -> None:
+            try:
+                devices = json.loads(msg.payload)
+            except (json.JSONDecodeError, TypeError):
+                return
+            if not isinstance(devices, list):
+                return
+            for dev in devices:
+                name = dev.get("friendly_name")
+                definition = dev.get("definition") or {}
+                if not name or not definition:
+                    continue
+                exposes = {
+                    e.get("property") or e.get("name")
+                    for e in definition.get("exposes", [])
+                    if isinstance(e, dict)
+                }
+                self._schedule_support[name] = _Z2M_SCHEDULE_KEYS[1] in exposes
+            self._update_schedule_issues()
+
+        self._bridge_device_unsub = await mqtt.async_subscribe(
+            self.hass, f"{self._base_topic}/bridge/devices", _handle_bridge_devices
+        )
+
+    def _schedule_supported(self, trv_id: str) -> bool | None:
+        """True/False if known, None if bridge/device not received yet."""
+        return self._schedule_support.get(self._resolve_name(trv_id))
+
+    @callback
+    def _update_schedule_issues(self) -> None:
+        for trv_id in self._subscriptions:
+            name = self._resolve_name(trv_id)
+            issue_id = f"z2m_schedule_unsupported_{trv_id}"
+            if self._schedule_support.get(name) is False:
+                if name not in self._schedule_warned:
+                    self._schedule_warned.add(name)
+                    _LOGGER.warning(
+                        "Z2M device '%s' does not expose schedule_<day>; weekly "
+                        "schedules need Zigbee2MQTT >= 2.14.4. Skipping programming.",
+                        name,
+                    )
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue_id,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="z2m_schedule_unsupported",
+                    translation_placeholders={"name": name},
+                )
+            else:
+                self._schedule_warned.discard(name)
+                ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
     async def async_teardown(self) -> None:
         """Tear down the Z2M backend - unsubscribe all TRVs."""
         if self._bridge_event_unsub is not None:
             self._bridge_event_unsub()
             self._bridge_event_unsub = None
+        if self._bridge_device_unsub is not None:
+            self._bridge_device_unsub()
+            self._bridge_device_unsub = None
+        for waiters in self._schedule_waiters.values():
+            for fut, _ in waiters:
+                fut.cancel()
         for trv_id in list(self._subscriptions):
             await self.async_unsubscribe_trv(trv_id)
         self._trv_states.clear()
         self._id_to_name.clear()
         self._name_to_id.clear()
+        self._schedule_waiters.clear()
+        self._schedule_written.clear()
+        self._schedule_support.clear()
+        self._schedule_warned.clear()
         _LOGGER.debug("Z2M backend teardown complete")
 
     # ── Subscriptions ──────────────────────────────────────────────────
@@ -304,12 +423,21 @@ class Z2MBackend(DanfossBackend):
             self._trv_states[trv_id] = state
             self._fire_state_update(trv_id, state)
 
+            for key in _Z2M_SCHEDULE_KEYS:
+                if key not in payload:
+                    continue
+                for fut, baseline in self._schedule_waiters.get((trv_id, key), []):
+                    if not fut.done() and payload[key] != baseline:
+                        fut.set_result(payload[key])
+
         unsub = await mqtt.async_subscribe(self.hass, topic, _handle_message)
         self._subscriptions[trv_id] = unsub
         _LOGGER.debug("Subscribed to TRV: %s (topic: %s)", trv_id, topic)
 
         # Request current state by publishing a get request
         await self._async_get(trv_id)
+
+        self._update_schedule_issues()
 
     async def async_unsubscribe_trv(self, trv_id: str) -> None:
         """Unsubscribe from MQTT topic for a TRV."""
@@ -322,6 +450,9 @@ class Z2MBackend(DanfossBackend):
         friendly_name = self._id_to_name.pop(trv_id, None)
         if friendly_name is not None:
             self._name_to_id.pop(friendly_name, None)
+
+        self._schedule_written.clear()
+        ir.async_delete_issue(self.hass, DOMAIN, f"z2m_schedule_unsupported_{trv_id}")
 
     async def async_get_trv_state(self, trv_id: str) -> TRVState | None:
         """Return cached TRV state."""
@@ -445,59 +576,65 @@ class Z2MBackend(DanfossBackend):
         mode: int,
         transitions: list[tuple[int, int]],
     ) -> None:
-        """Send SetWeeklySchedule command via Z2M.
+        """Write one day via Z2M's schedule_<day> (queued for sleepy TRVs).
 
-        Z2M exposes the weekly_schedule attribute as a writable JSON object.
-        The format expected by Z2M for Danfoss devices is a JSON payload
-        with the schedule data sent through the set endpoint.
+        An empty transition list clears the day.
         """
-        # Z2M expects schedule as a JSON object with day/transitions
-        # Build the schedule payload in Z2M's expected format
-        schedule_payload = {
-            "weekly_schedule": {
-                "dayofweek": day_of_week,
-                "numoftrans": num_transitions,
-                "mode": mode,
-                "transitions": [
-                    {"transitionTime": t[0], "heatSetpoint": t[1]} for t in transitions
-                ],
-            }
-        }
-        await self._async_set(trv_id, schedule_payload)
-        _LOGGER.debug(
-            "Set weekly schedule for TRV %s (dow=0x%02X, %d transitions)",
-            trv_id,
-            day_of_week,
-            num_transitions,
-        )
+        if self._schedule_supported(trv_id) is False:
+            raise ScheduleNotSupportedError(
+                f"Z2M device for TRV {trv_id} does not expose schedule_<day>"
+            )
+        key = _dow_to_key(day_of_week)
+        value = _format_z2m_day(transitions)
+        await self._async_set(trv_id, {key: value})
+        self._schedule_written[(trv_id, key)] = value
+        _LOGGER.debug("Set %s for TRV '%s': %s", key, trv_id, value)
 
     async def async_get_weekly_schedule(
         self, trv_id: str, day_of_week: int
     ) -> list[tuple[int, int]] | None:
-        """Request GetWeeklySchedule from TRV via Z2M.
+        """Read one day back via Z2M.
 
-        Z2M doesn't have a clean request/response model for this over MQTT.
-        We send a get request and the response arrives as a state update.
-        Returns None as we rely on state subscription for the response.
+        Returns the TRV's transitions, [] for an empty day, or None if unknown.
+        Resolves early when the TRV reports a value different from what we
+        know; otherwise falls bacl to the known value after the timeout.
+        Limitations: if the TRV never replies, the known/cached value is
+        returned. This can never produce a false "empty" result.
         """
-        # Trigger a get request for the schedule
-        await self._async_get(trv_id, {"weekly_schedule": ""})
-        _LOGGER.debug(
-            "Requested weekly schedule from TRV %s (dow=0x%02X)",
-            trv_id,
-            day_of_week,
-        )
-        # The response will come through the MQTT subscription
-        # Callers should read the cached state after a short delay
-        return None
+        if self._schedule_supported(trv_id) is False:
+            return None
+        key = _dow_to_key(day_of_week)
+        state = self._trv_states.get(trv_id)
+        cached = (state.raw or {}).get(key) if state else None
+        baseline = self._schedule_written.get((trv_id, key), cached)
+
+        fut: asyncio.Future[str] = self.hass.loop.create_future()
+        waiters = self._schedule_waiters.setdefault((trv_id, key), [])
+        entry = (fut, baseline)
+        waiters.append(entry)
+        try:
+            await self._async_get(trv_id, {key: ""})
+            try:
+                value: str | None = await asyncio.wait_for(fut, _SCHEDULE_READ_TIMEOUT)
+            except TimeoutError:
+                value = baseline
+        finally:
+            waiters.remove(entry)
+            if not waiters:
+                self._schedule_waiters.pop((trv_id, key), None)
+
+        if value is None:
+            return None
+        return _parse_z2m_day(value)
 
     async def async_clear_weekly_schedule(self, trv_id: str) -> None:
-        """Send ClearWeeklySchedule command via Z2M.
-
-        Z2M exposes this through the clear_weekly_schedule attribute.
-        """
-        await self._async_set(trv_id, {"clear_weekly_schedule": ""})
-        _LOGGER.debug("Cleared weekly schedule for TRV %s", trv_id)
+        """Send ClearWeeklySchedule command via Z2M."""
+        if self._schedule_supported(trv_id) is False:
+            await self._async_set(trv_id, {"clear_weekly_schedule": ""})
+            return
+        for key in _Z2M_SCHEDULE_KEYS:
+            await self._async_set(trv_id, {key: ""})
+            self._schedule_written[(trv_id, key)] = ""
 
     async def async_set_programming_mode(self, trv_id: str, mode: int) -> None:
         """Write Thermostat Programming Operation Mode via Z2M.

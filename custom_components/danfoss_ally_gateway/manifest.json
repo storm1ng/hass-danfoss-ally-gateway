@@ -3,6 +3,7 @@
   "name": "Danfoss Ally Gateway",
   "after_dependencies": [
     "mqtt",
+    "schedule",
     "zha"
   ],
   "codeowners": [
