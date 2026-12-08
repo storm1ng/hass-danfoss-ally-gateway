@@ -493,29 +493,28 @@ class ScheduleDelegate:
         if transitions:
             return
 
-        if not transitions:
-            _LOGGER.warning(
-                "TRV %s in room '%s' lost schedule after power cycle. "
-                "Re-programming schedule and restoring settings.",
+        _LOGGER.warning(
+            "TRV %s in room '%s' lost schedule after power cycle. "
+            "Re-programming schedule and restoring settings.",
+            trv_id,
+            self._room_name,
+        )
+        try:
+            await self._async_reprogram_single_trv(trv_id)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception(
+                "Failed to re-program schedule on TRV %s after rejoin",
                 trv_id,
-                self._room_name,
             )
+
+        if self._mode != SCHEDULE_MODE_MANUAL:
             try:
-                await self._async_reprogram_single_trv(trv_id)
+                await self._backend.async_set_programming_mode(trv_id, self._mode)
             except Exception:  # noqa: BLE001
                 _LOGGER.exception(
-                    "Failed to re-program schedule on TRV %s after rejoin",
+                    "Failed to re-set programming mode on TRV %s after rejoin",
                     trv_id,
                 )
-
-            if self._mode != SCHEDULE_MODE_MANUAL:
-                try:
-                    await self._backend.async_set_programming_mode(trv_id, self._mode)
-                except Exception:  # noqa: BLE001
-                    _LOGGER.exception(
-                        "Failed to re-set programming mode on TRV %s after rejoin",
-                        trv_id,
-                    )
 
     async def _async_reprogram_single_trv(self, trv_id: str) -> None:
         """Re-program the current schedule on a single TRV."""
