@@ -451,7 +451,8 @@ class Z2MBackend(DanfossBackend):
         if friendly_name is not None:
             self._name_to_id.pop(friendly_name, None)
 
-        self._schedule_written.clear()
+        for key in [k for k in self._schedule_written if k[0] == trv_id]:
+            del self._schedule_written[key]
         ir.async_delete_issue(self.hass, DOMAIN, f"z2m_schedule_unsupported_{trv_id}")
 
     async def async_get_trv_state(self, trv_id: str) -> TRVState | None:
