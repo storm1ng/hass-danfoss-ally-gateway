@@ -6,5 +6,14 @@
         "tests"
     ],
     "python.testing.unittestEnabled": false,
-    "python.testing.pytestEnabled": true
+    "python.testing.pytestEnabled": true,
+    "python.analysis.exclude": [
+        "**/tests/**",
+        "**/__pycache__/**",
+        "**/.venv/**"
+    ],
+    "files.watcherExclude": {
+        "**/.git/objects/**": true,
+        "**/__pycache__/**": true
+    }
 }
