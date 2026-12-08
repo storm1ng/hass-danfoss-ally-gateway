@@ -193,12 +193,12 @@ def _dow_to_key(day_of_week: int) -> str:
 
 
 def _format_z2m_day(transitions: list[tuple[int, int]]) -> str:
-    """[(360, 2100)], (1320, 1700)] --> '06:00/21 22:00/17'."""
+    """[(360, 2100), (1320, 1700)] --> '06:00/21 22:00/17'."""
     return " ".join(f"{m // 60:02d}:{m % 60:02d}/{sp / 100:g}" for m, sp in transitions)
 
 
 def _parse_z2m_day(value: str) -> list[tuple[int, int]] | None:
-    """'06:00/21 22:00/17' --> [(360, 2100)], (1320, 1700)]."""
+    """'06:00/21 22:00/17' --> [(360, 2100), (1320, 1700)]."""
     result: list[tuple[int, int]] = []
     for token in value.split():
         match = _Z2M_TRANSITION_RE.match(token)
@@ -232,8 +232,8 @@ class Z2MBackend(DanfossBackend):
         self._subscriptions: dict[str, Any] = {}  # trv_id (UUID) -> unsubscribe
         self._trv_states: dict[str, TRVState] = {}  # trv_id (UUID) -> latest state
         self._bridge_event_unsub: Any = None  # bridge/event subscription
-        self._bridge_device_unsub: Any = None
-        # friendly_name -> True/False once bridge/device is received
+        self._bridge_devices_unsub: Any = None
+        # friendly_name -> True/False once bridge/devices is received
         self._schedule_support: dict[str, bool] = {}
         self._schedule_warned: set[str] = set()
         # (trv_id, key) ->last value we wrote (Z2M echoes optimistically)
@@ -323,7 +323,7 @@ class Z2MBackend(DanfossBackend):
                 self._schedule_support[name] = _Z2M_SCHEDULE_KEYS[1] in exposes
             self._update_schedule_issues()
 
-        self._bridge_device_unsub = await mqtt.async_subscribe(
+        self._bridge_devices_unsub = await mqtt.async_subscribe(
             self.hass, f"{self._base_topic}/bridge/devices", _handle_bridge_devices
         )
 
@@ -362,9 +362,9 @@ class Z2MBackend(DanfossBackend):
         if self._bridge_event_unsub is not None:
             self._bridge_event_unsub()
             self._bridge_event_unsub = None
-        if self._bridge_device_unsub is not None:
-            self._bridge_device_unsub()
-            self._bridge_device_unsub = None
+        if self._bridge_devices_unsub is not None:
+            self._bridge_devices_unsub()
+            self._bridge_devices_unsub = None
         for waiters in self._schedule_waiters.values():
             for fut, _ in waiters:
                 fut.cancel()
@@ -598,7 +598,7 @@ class Z2MBackend(DanfossBackend):
 
         Returns the TRV's transitions, [] for an empty day, or None if unknown.
         Resolves early when the TRV reports a value different from what we
-        know; otherwise falls bacl to the known value after the timeout.
+        know; otherwise falls back to the known value after the timeout.
         Limitations: if the TRV never replies, the known/cached value is
         returned. This can never produce a false "empty" result.
         """

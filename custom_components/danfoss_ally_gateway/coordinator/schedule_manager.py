@@ -180,7 +180,7 @@ class ScheduleDelegate:
                 if trv_id not in self._unsupported_trvs:
                     self._unsupported_trvs.add(trv_id)
                     _LOGGER.warning(
-                        "Skipping schedule for TRV %s inf room '%s': %s",
+                        "Skipping schedule for TRV %s in room '%s': %s",
                         trv_id,
                         self._room_name,
                         err,
@@ -204,7 +204,7 @@ class ScheduleDelegate:
                     continue
                 await self._async_verify_schedule(trv_id, expected)
 
-        # A tracked task (no a background task): it doesn't block programming,
+        # A tracked task (not a background task): it doesn't block programming,
         # but hass.async_block_till_done() waits for it, which keeps tests
         # deterministic and avoids "lingering task" failures.
         self._verify_task = self.hass.async_create_task(
@@ -466,7 +466,7 @@ class ScheduleDelegate:
                 continue
 
             if transitions is None:
-                continue  # unkwnown (unsupported / no reply) - not a power cycle
+                continue  # unknown (unsupported / no reply) - not a power cycle
             if not transitions:
                 _LOGGER.warning(
                     "TRV %s in room '%s' has empty schedule (power cycle?). "

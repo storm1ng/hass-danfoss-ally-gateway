@@ -311,7 +311,7 @@ class TestZ2MLifecycle:
         await backend.async_setup()
         await backend.async_teardown()
         await backend.async_teardown()
-        assert backend._bridge_device_unsub is None
+        assert backend._bridge_devices_unsub is None
 
     async def test_base_topic_stripping(self, hass):
         """Trailing slash is stripped from base topic."""
@@ -752,7 +752,7 @@ class TestZ2MPerDaySchedule:
         await backend.async_set_weekly_schedule("trv1", 0x02, 1, 0x01, [(360, 2100)])
         assert mock_mqtt.async_publish.call_count == 1
 
-    async def test_suppoted_device(self, hass, z2m):
+    async def test_supported_device(self, hass, z2m):
         backend, _, handlers = z2m
         handlers[BRIDGE_DEVICES](_msg(BRIDGE_DEVICES, _bridge_devices()))
         assert backend._schedule_supported("trv1") is True

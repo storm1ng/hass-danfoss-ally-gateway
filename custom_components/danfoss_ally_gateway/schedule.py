@@ -436,6 +436,8 @@ def from_ha_schedule(
 
     ``schedule_data`` is keyed by day name ("monday", ...); each value is a
     list of blocks with ``datetime.time`` "from"/"to" (24:00 == time.max)
+    Raises:
+        ValueError: If blocks exceed max per day or are too short.
     """
     day_blocks: dict[int, list[tuple[int, int]]] = {i: [] for i in range(7)}
 

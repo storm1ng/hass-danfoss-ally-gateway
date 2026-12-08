@@ -1913,7 +1913,7 @@ class TestScheduleProgramming:
         assert {c.args[1] for c in calls} == {SCHEDULE_DOW_MONDAY}
         await coord.async_teardown()
 
-    async def test_teardown_cancels_verificaton(
+    async def test_teardown_cancels_verification(
         self, hass, mock_backend, subentry_data
     ):
         coord = RoomCoordinator(hass, mock_backend, subentry_data)
