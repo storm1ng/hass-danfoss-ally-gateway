@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
@@ -33,6 +33,15 @@ def _make_ally_entry(
     entry = MockConfigEntry(domain=DOMAIN, data=data)
     entry.add_to_hass(hass)
     return entry
+
+
+def _mock_z2m_backend() -> AsyncMock:
+    """Z2M backend mock: async methods stay AsyncMock, the sync
+    regster_* methods return a plain unsubscribe callable."""
+    backend = AsyncMock()
+    backend.register_state_callback = MagicMock(return_value=lambda: None)
+    backend.register_announce_callback = MagicMock(return_value=lambda: None)
+    return backend
 
 
 class TestSetupDependencyValidation:
@@ -135,14 +144,7 @@ class TestOrphanedEntityCleanup:
         with patch(
             "custom_components.danfoss_ally_gateway.Z2MBackend"
         ) as mock_backend_cls:
-            mock_backend = AsyncMock()
-            mock_backend.async_setup = AsyncMock()
-            mock_backend.async_subscribe_trv = AsyncMock()
-            mock_backend.register_state_callback = AsyncMock(return_value=lambda: None)
-            mock_backend.register_announce_callback = AsyncMock(
-                return_value=lambda: None
-            )
-            mock_backend_cls.return_value = mock_backend
+            mock_backend_cls.return_value = _mock_z2m_backend()
 
             # Setup the integration (this should clean up orphaned entities)
             await hass.config_entries.async_setup(entry.entry_id)
@@ -208,14 +210,7 @@ class TestOrphanedEntityCleanup:
         with patch(
             "custom_components.danfoss_ally_gateway.Z2MBackend"
         ) as mock_backend_cls:
-            mock_backend = AsyncMock()
-            mock_backend.async_setup = AsyncMock()
-            mock_backend.async_subscribe_trv = AsyncMock()
-            mock_backend.register_state_callback = AsyncMock(return_value=lambda: None)
-            mock_backend.register_announce_callback = AsyncMock(
-                return_value=lambda: None
-            )
-            mock_backend_cls.return_value = mock_backend
+            mock_backend_cls.return_value = _mock_z2m_backend()
 
             await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
@@ -257,14 +252,7 @@ class TestOrphanedEntityCleanup:
         with patch(
             "custom_components.danfoss_ally_gateway.Z2MBackend"
         ) as mock_backend_cls:
-            mock_backend = AsyncMock()
-            mock_backend.async_setup = AsyncMock()
-            mock_backend.async_subscribe_trv = AsyncMock()
-            mock_backend.register_state_callback = AsyncMock(return_value=lambda: None)
-            mock_backend.register_announce_callback = AsyncMock(
-                return_value=lambda: None
-            )
-            mock_backend_cls.return_value = mock_backend
+            mock_backend_cls.return_value = _mock_z2m_backend()
 
             await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
