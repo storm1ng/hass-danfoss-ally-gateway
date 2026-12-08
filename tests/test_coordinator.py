@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,11 +16,23 @@ from conftest import (
     report_setpoint,
     setup_room,
 )
-from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
+from homeassistant.components.schedule.const import DATA_SCHEDULE
+from homeassistant.const import EVENT_STATE_CHANGED, STATE_ON, STATE_UNAVAILABLE
+from homeassistant.setup import async_setup_component
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import async_capture_events
 
+from custom_components.danfoss_ally_gateway.backend import ScheduleNotSupportedError
 from custom_components.danfoss_ally_gateway.const import (
     CONF_TRV_ENTITIES,
+    DEFAULT_AT_HOME_TEMP,
+    DEFAULT_AWAY_TEMP,
     LOAD_BALANCE_DISABLED_VALUE,
+    SCHEDULE_DOW_ALL,
+    SCHEDULE_DOW_MONDAY,
+    SCHEDULE_DOW_SUNDAY,
+    SCHEDULE_DOW_TUESDAY,
+    SCHEDULE_DOW_WEDNESDAY,
     SCHEDULE_MODE_MANUAL,
     SCHEDULE_MODE_SCHEDULE,
     SCHEDULE_MODE_SCHEDULE_PREHEAT,
@@ -41,6 +55,72 @@ from custom_components.danfoss_ally_gateway.schedule import (
     ScheduleEvent,
     WeeklySchedule,
 )
+
+SCHEDULE_HELPER = "schedule.heating"
+HOME_X100 = round(DEFAULT_AT_HOME_TEMP * 100)
+AWAY_X100 = round(DEFAULT_AWAY_TEMP * 100)
+
+
+def _monday_schedule() -> WeeklySchedule:
+    ws = WeeklySchedule()
+    ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
+    return ws
+
+
+async def _programmed_room(hass, mock_backend, subentry_data, ws=None):
+    """Room with a programmed schedule; backend mock reset afterwards."""
+    coord = RoomCoordinator(hass, mock_backend, subentry_data)
+    await coord.async_setup()
+    await coord.async_program_schedule(ws or _monday_schedule())
+    await hass.async_block_till_done()  # Let read-back verification finish
+    for m in (
+        mock_backend.async_clear_weekly_schedule,
+        mock_backend.async_set_weekly_schedule,
+        mock_backend.async_get_weekly_schedule,
+        mock_backend.async_sync_time,
+        mock_backend.async_set_programming_mode,
+    ):
+        m.reset_mock()
+    return coord
+
+
+def _set_calls_by_trv(mock_backend) -> dict[str, dict[int, list]]:
+    """ "{trv_id: {day_of_week: transitions}} from async_set_weekly calls."""
+    result: dict[str, dict[int, list]] = {}
+    for c in mock_backend.async_set_weekly_schedule.call_args_list:
+        result.setdefault(c.args[0], {})[c.kwargs["day_of_week"]] = c.kwargs[
+            "transitions"
+        ]
+    return result
+
+
+@pytest.fixture
+async def schedule_helper(hass, freezer):
+    """Real schedule helper: Mon + tue 06-08 at home.
+
+    Time is frozen on Monday 2026-11-23 12:00, so the helper is off and its next_event is Tuesday 06:00
+    """
+    freezer.move_to(
+        datetime(2026, 11, 23, 12, 0, tzinfo=dt_util.get_default_time_zone())
+    )
+    assert await async_setup_component(
+        hass,
+        "schedule",
+        {
+            "schedule": {
+                "heating": {
+                    "name": "Heating",
+                    "monday": [{"from": "06:00", "to": "08:00"}],
+                    "tuesday": [{"from": "06:00", "to": "08:00"}],
+                }
+            }
+        },
+    )
+    await hass.async_block_till_done()
+    entity = hass.data[DATA_SCHEDULE].component.get_entity(SCHEDULE_HELPER)
+    yield entity
+    await entity.async_remove()  # cancels the helper's update timer
+
 
 # ── Setup / Teardown ──────────────────────────────────────────────────
 
@@ -818,6 +898,8 @@ class TestOwnEchoDetection:
 
 
 # ── Power Cycle Detection ─────────────────────────────────────────────
+
+
 class TestPowerCycleDetection:
     """Tests for power-cycle detection and schedule recovery."""
 
@@ -838,83 +920,81 @@ class TestPowerCycleDetection:
     async def test_power_cycle_e10_triggers_recovery(
         self, hass, mock_backend, subentry_data
     ):
-        """E10 detected via poll triggers time sync and schedule recovery."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule first
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
-        mock_backend.async_sync_time.reset_mock()
-
-        # Simulate E10 + empty schedule on TRV
+        """E10 -> time sync + re-program (all 7 days, no clear)."""
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_read_sw_error_code.return_value = "invalid_clock_information"
         mock_backend.async_get_weekly_schedule.return_value = None
 
         await coord._async_check_power_cycle()
 
-        # Should re-sync time for both TRVs
         assert mock_backend.async_sync_time.call_count == 2
-        # Should clear and re-program for each TRV
-        assert mock_backend.async_clear_weekly_schedule.call_count == 2
-        assert mock_backend.async_set_weekly_schedule.call_count >= 2
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        assert mock_backend.async_set_weekly_schedule.call_count == 14
         await coord.async_teardown()
 
     async def test_power_cycle_schedule_empty_triggers_recovery(
         self, hass, mock_backend, subentry_data
     ):
-        """Empty schedule on TRV (without E10) triggers recovery."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
+        """Confirm empty schedule ([]) without E10 triggers recovery."""
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
+        mock_backend.async_read_sw_error_code.return_value = "ok"
+        mock_backend.async_get_weekly_schedule.return_value = []
 
-        # Program a schedule first
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
+        await coord._async_check_power_cycle()
 
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        assert mock_backend.async_set_weekly_schedule.call_count == 14
+        await coord.async_teardown()
 
-        # No E10, but schedule is empty on TRV
+    async def test_power_cycle_unreadable_schedule_no_recovery(
+        self, hass, mock_backend, subentry_data
+    ):
+        """None (unsupported / no reply) is not a power cycle."""
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_read_sw_error_code.return_value = "ok"
         mock_backend.async_get_weekly_schedule.return_value = None
 
         await coord._async_check_power_cycle()
 
-        # Should re-program for each TRV
-        assert mock_backend.async_clear_weekly_schedule.call_count == 2
-        assert mock_backend.async_set_weekly_schedule.call_count >= 2
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
         await coord.async_teardown()
 
     async def test_no_power_cycle_schedule_present(
         self, hass, mock_backend, subentry_data
     ):
         """No action when schedule is still present on TRV."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
-        mock_backend.async_sync_time.reset_mock()
-
-        # No E10, schedule still present
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_read_sw_error_code.return_value = "ok"
         mock_backend.async_get_weekly_schedule.return_value = [(360, 2100)]
 
         await coord._async_check_power_cycle()
 
-        # Should not re-sync or re-program
         mock_backend.async_sync_time.assert_not_called()
-        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        await coord.async_teardown()
+
+    async def test_power_cycle_probes_a_schedule_day(
+        self, hass, mock_backend, subentry_data
+    ):
+        """Wednesday-only schedule: probe Wednesday, not Monday."""
+        ws = WeeklySchedule()
+        ws.days[3] = DaySchedule(
+            events=[ScheduleEvent(1080, 21.0), ScheduleEvent(1320, 17.0)]
+        )
+        coord = await _programmed_room(hass, mock_backend, subentry_data, ws)
+        mock_backend.async_read_sw_error_code.return_value = "ok"
+        mock_backend.async_get_weekly_schedule.return_value = [
+            (1080, 2100),
+            (1320, 1700),
+        ]
+
+        await coord._async_check_power_cycle()
+
+        calls = mock_backend.async_get_weekly_schedule.call_args_list
+        assert len(calls) == 2  # one per TRV
+        assert {c.args[1] for c in calls} == {SCHEDULE_DOW_WEDNESDAY}
+        mock_backend.async_set_weekly_schedule.assert_not_called()
         await coord.async_teardown()
 
     async def test_no_schedule_stored_skips_check(
@@ -932,59 +1012,34 @@ class TestPowerCycleDetection:
 
         # Should not call anything
         mock_backend.async_sync_time.assert_not_called()
-        mock_backend.async_get_weekly_schedule.assert_not_called()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
         await coord.async_teardown()
 
     async def test_device_announce_triggers_recovery(
         self, hass, mock_backend, subentry_data
     ):
-        """Device announce fires recovery after delay."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
-
-        # Simulate empty schedule on TRV after rejoin
+        """After a real rejoin an unknown schedule (None) is re-programmed."""
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_get_weekly_schedule.return_value = None
 
-        # Directly call the rejoin handler (skip the 5s delay for testing)
         trv_id = coord._trv_ids[0]
         await coord._async_handle_device_rejoin(trv_id)
 
-        # Should re-program
-        assert mock_backend.async_clear_weekly_schedule.call_count == 1
-        assert mock_backend.async_set_weekly_schedule.call_count >= 1
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        calls = mock_backend.async_set_weekly_schedule.call_args_list
+        assert len(calls) == 7
+        assert {c.args[0] for c in calls} == {trv_id}
         await coord.async_teardown()
 
     async def test_device_announce_no_recovery_if_schedule_present(
         self, hass, mock_backend, subentry_data
     ):
         """No recovery if schedule is still present after announce."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
-
-        # Schedule still present on TRV
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_get_weekly_schedule.return_value = [(360, 2100)]
 
-        trv_id = coord._trv_ids[0]
-        await coord._async_handle_device_rejoin(trv_id)
+        await coord._async_handle_device_rejoin(coord._trv_ids[0])
 
-        # Should NOT re-program
-        mock_backend.async_clear_weekly_schedule.assert_not_called()
         mock_backend.async_set_weekly_schedule.assert_not_called()
         await coord.async_teardown()
 
@@ -997,6 +1052,22 @@ class TestPowerCycleDetection:
 
         # Backend should have announce callbacks registered
         assert len(mock_backend._announce_callbacks) > 0
+        await coord.async_teardown()
+
+    async def test_device_announce_restores_mode(
+        self, hass, mock_backend, subentry_data
+    ):
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
+        await coord.async_set_schedule_mode(enabled=True, preheat=True)
+        mock_backend.async_set_programming_mode.reset_mock()
+        mock_backend.async_get_weekly_schedule.return_value = []
+
+        trv_id = coord._trv_ids[0]
+        await coord._async_handle_device_rejoin(trv_id)
+
+        mock_backend.async_set_programming_mode.assert_called_once_with(
+            trv_id, SCHEDULE_MODE_SCHEDULE_PREHEAT
+        )
         await coord.async_teardown()
 
     async def test_rejoin_restores_load_balancing_enable(
@@ -1022,36 +1093,21 @@ class TestPowerCycleDetection:
         self, hass, mock_backend, subentry_data
     ):
         """E10 in pushed state data triggers power-cycle recovery."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule so recovery has something to restore
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
-        mock_backend.async_set_weekly_schedule.reset_mock()
-
-        # Simulate empty schedule on TRV after power cycle
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_get_weekly_schedule.return_value = None
 
-        # Push a state update with E10 flag
         trv_id = coord._trv_ids[0]
-        state = make_trv_state(
-            entity_id=trv_id,
-            raw={"system_status_code": "invalid_clock_information"},
+        coord._handle_trv_state_update(
+            trv_id,
+            make_trv_state(
+                entity_id=trv_id,
+                raw={"system_status_code": "invalid_clock_information"},
+            ),
         )
-        coord._handle_trv_state_update(trv_id, state)
-
-        # Let the async task run
         await hass.async_block_till_done()
 
-        # Should trigger recovery (schedule reprogram)
-        mock_backend.async_clear_weekly_schedule.assert_called()
-        assert mock_backend.async_set_weekly_schedule.call_count >= 1
-
-        # Dedup guard should be cleared after recovery
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        assert mock_backend.async_set_weekly_schedule.call_count == 7
         assert trv_id not in coord._recovering_trvs
         await coord.async_teardown()
 
@@ -1059,34 +1115,21 @@ class TestPowerCycleDetection:
         self, hass, mock_backend, subentry_data
     ):
         """Second E10 push while recovery is running does not trigger again."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        # Program a schedule
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
         mock_backend.async_get_weekly_schedule.return_value = None
 
         trv_id = coord._trv_ids[0]
-
-        # Manually set the dedup guard (simulate recovery in progress)
-        coord._recovering_trvs.add(trv_id)
-
-        # Push a state update with E10 flag
-        state = make_trv_state(
-            entity_id=trv_id,
-            raw={"system_status_code": "invalid_clock_information"},
+        coord._recovering_trvs.add(trv_id)  # recovery already running
+        coord._handle_trv_state_update(
+            trv_id,
+            make_trv_state(
+                entity_id=trv_id,
+                raw={"system_status_code": "invalid_clock_information"},
+            ),
         )
-        coord._handle_trv_state_update(trv_id, state)
         await hass.async_block_till_done()
 
-        # Should NOT trigger recovery because dedup guard is active
-        mock_backend.async_clear_weekly_schedule.assert_not_called()
-
-        # Clean up
+        mock_backend.async_set_weekly_schedule.assert_not_called()
         coord._recovering_trvs.discard(trv_id)
         await coord.async_teardown()
 
@@ -1094,25 +1137,19 @@ class TestPowerCycleDetection:
         self, hass, mock_backend, subentry_data
     ):
         """Normal state push (no E10) does not trigger recovery."""
-        coord = RoomCoordinator(hass, mock_backend, subentry_data)
-        await coord.async_setup()
-
-        ws = WeeklySchedule()
-        ws.days[1] = DaySchedule(events=[ScheduleEvent(360, 21.0)])
-        await coord.async_program_schedule(ws)
-
-        mock_backend.async_clear_weekly_schedule.reset_mock()
+        coord = await _programmed_room(hass, mock_backend, subentry_data)
 
         trv_id = coord._trv_ids[0]
-        state = make_trv_state(
-            entity_id=trv_id,
-            raw={"system_status_code": "ok"},
+        coord._handle_trv_state_update(
+            trv_id,
+            make_trv_state(
+                entity_id=trv_id,
+                raw={"system_status_code": "ok"},
+            ),
         )
-        coord._handle_trv_state_update(trv_id, state)
         await hass.async_block_till_done()
 
-        # Should NOT trigger recovery
-        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
         assert trv_id not in coord._recovering_trvs
         await coord.async_teardown()
 
@@ -1835,7 +1872,7 @@ class TestScheduleProgramming:
     """Tests for schedule programming and mode control."""
 
     async def test_program_schedule(self, hass, mock_backend, subentry_data):
-        """Programming a schedule should clear, send, and store."""
+        """All 7 days are written per TRV (empty days clear), no clear command."""
         coord = RoomCoordinator(hass, mock_backend, subentry_data)
         await coord.async_setup()
 
@@ -1846,19 +1883,83 @@ class TestScheduleProgramming:
                 ScheduleEvent(1320, 18.0),
             ]
         )
-
         await coord.async_program_schedule(ws)
+        await hass.async_block_till_done()
 
-        # Should have cleared schedule on both TRVs
-        assert mock_backend.async_clear_weekly_schedule.call_count == 2
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        by_trv = _set_calls_by_trv(mock_backend)
+        assert set(by_trv) == {"trv_1", "trv_2"}
+        for days in by_trv.values():
+            assert set(days) == set(SCHEDULE_DOW_ALL)
+            assert days[SCHEDULE_DOW_MONDAY] == [(360, 2100), (1320, 1800)]
+            assert days[SCHEDULE_DOW_TUESDAY] == []
+        assert mock_backend.async_set_weekly_schedule.call_count == 14
 
-        # Should have sent schedule to both TRVs
-        assert mock_backend.async_set_weekly_schedule.call_count >= 2
+        assert coord._current_schedule is ws
+        await coord.async_teardown()
 
-        # Should have stored the schedule
-        assert coord._current_schedule is not None
-        assert coord._current_schedule.total_events == 2
+    async def test_verification_reads_every_trv(
+        self, hass, mock_backend, subentry_data
+    ):
+        coord = RoomCoordinator(hass, mock_backend, subentry_data)
+        await coord.async_setup()
+        mock_backend.async_get_weekly_schedule.return_value = [(360, 2100)]
 
+        await coord.async_program_schedule(_monday_schedule())
+        await hass.async_block_till_done()
+
+        calls = mock_backend.async_get_weekly_schedule.call_args_list
+        assert {c.args[0] for c in calls} == {"trv_1", "trv_2"}
+        assert {c.args[1] for c in calls} == {SCHEDULE_DOW_MONDAY}
+        await coord.async_teardown()
+
+    async def test_teardown_cancels_verification(
+        self, hass, mock_backend, subentry_data
+    ):
+        coord = RoomCoordinator(hass, mock_backend, subentry_data)
+        await coord.async_setup()
+        never = asyncio.Event()
+
+        async def _hang(*_args):
+            await never.wait()
+
+        mock_backend.async_get_weekly_schedule.side_effect = _hang
+        await coord.async_program_schedule(_monday_schedule())
+        for _ in range(3):
+            await asyncio.sleep(0)  # Let the verification task start
+        task = coord._schedule._verify_task
+        assert task is not None and not task.done()
+
+        await coord.async_teardown()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert task.cancelled()
+        assert coord._schedule._verify_task is None
+
+    async def test_unsupported_trv_skipped_and_logged_once(
+        self, hass, mock_backend, subentry_data, caplog
+    ):
+        coord = RoomCoordinator(hass, mock_backend, subentry_data)
+        await coord.async_setup()
+
+        async def _set(trv_id, **_kwargs):
+            if trv_id == "trv_1":
+                raise ScheduleNotSupportedError("no schedule_<day>")
+
+        mock_backend.async_set_weekly_schedule.side_effect = _set
+
+        await coord.async_program_schedule(_monday_schedule())
+        await coord.async_program_schedule(_monday_schedule())
+        await hass.async_block_till_done()
+
+        calls = mock_backend.async_set_weekly_schedule.call_args_list
+        assert sum(c.args[0] == "trv_1" for c in calls) == 2  # 1st day only twice
+        assert sum(c.args[0] == "trv_2" for c in calls) == 14
+        assert caplog.text.count("Skipping schedule for TRV trv_1") == 1
+        # verification skips on unsupported TRV
+        assert {
+            c.args[0] for c in mock_backend.async_get_weekly_schedule.call_args_list
+        } == {"trv_2"}
         await coord.async_teardown()
 
     async def test_program_invalid_schedule_raises(
@@ -1969,6 +2070,163 @@ class TestScheduleProgramming:
         assert coord.schedule_mode == SCHEDULE_MODE_MANUAL
         assert coord.schedule_mode_option == "manual"
         assert coord._current_schedule is None
+
+
+# ── Schedule Helper Sync ──────────────────────────────────────────────
+
+
+class TestScheduleHelperSync:
+    """Sync the HA schedule helper (real `schedule` integration)."""
+
+    @staticmethod
+    def _room(hass, mock_backend, **kwargs):
+        return RoomCoordinator(
+            hass,
+            mock_backend,
+            make_subentry_data(schedule_entity=SCHEDULE_HELPER, **kwargs),
+        )
+
+    async def test_setup_loads_baseline_without_writing(
+        self, hass, mock_backend, schedule_helper
+    ):
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+        await hass.async_block_till_done()
+
+        expected = [
+            ScheduleEvent(360, DEFAULT_AT_HOME_TEMP),
+            ScheduleEvent(480, DEFAULT_AWAY_TEMP),
+        ]
+        assert coord._current_schedule is not None
+        assert coord._current_schedule.days[1].events == expected  # Monday
+        assert coord._current_schedule.days[2].events == expected  # Tuesday
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+        mock_backend.async_set_programming_mode.assert_not_called()
+        assert coord.schedule_mode == SCHEDULE_MODE_MANUAL
+        await coord.async_teardown()
+
+    async def test_unchanged_schedule_is_not_reprogrammed(
+        self, hass, mock_backend, schedule_helper
+    ):
+        """On/off flips resync, but the TRVs are not written again."""
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+
+        await coord._schedule.async_sync_from_entity()
+        await hass.async_block_till_done()
+
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        mock_backend.async_set_programming_mode.assert_not_called()
+        await coord.async_teardown()
+
+    async def test_edit_without_state_change_programs(
+        self, hass, mock_backend, schedule_helper
+    ):
+        """Adding a block only fires state_reported; it must still programm."""
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+        await hass.async_block_till_done()
+        state_changed = async_capture_events(hass, EVENT_STATE_CHANGED)
+
+        # Wednesday block: state(off) and next_event (Tue 06:00) stay the same
+        await schedule_helper.async_update_config(
+            {
+                "id": "heating",
+                "name": "Heating",
+                "monday": [{"from": "06:00", "to": "08:00"}],
+                "tuesday": [{"from": "06:00", "to": "08:00"}],
+                "wednesday": [{"from": "18:00", "to": "22:00"}],
+            }
+        )
+        await hass.async_block_till_done()
+
+        assert [
+            e for e in state_changed if e.data["entity_id"] == SCHEDULE_HELPER
+        ] == []
+        assert coord._current_schedule is not None
+        assert coord._current_schedule.days[3].events == [
+            ScheduleEvent(1080, DEFAULT_AT_HOME_TEMP),
+            ScheduleEvent(1320, DEFAULT_AWAY_TEMP),
+        ]
+
+        by_trv = _set_calls_by_trv(mock_backend)
+        assert set(by_trv) == {"trv_1", "trv_2"}
+        for days in by_trv.values():
+            assert set(days) == set(SCHEDULE_DOW_ALL)
+            assert (1080, HOME_X100) in days[SCHEDULE_DOW_WEDNESDAY]
+            assert (1320, AWAY_X100) in days[SCHEDULE_DOW_WEDNESDAY]
+            assert days[SCHEDULE_DOW_SUNDAY] == []
+        mock_backend.async_clear_weekly_schedule.assert_not_called()
+
+        # preheat_enabled defaults to True
+        assert coord.schedule_mode == SCHEDULE_MODE_SCHEDULE_PREHEAT
+        assert mock_backend.async_set_programming_mode.call_count == 2
+        await coord.async_teardown()
+
+    async def test_edit_with_preheat_disabled_sets_schedule_mode(
+        self, hass, mock_backend, schedule_helper
+    ):
+        coord = self._room(hass, mock_backend, preheat_enabled=False)
+        await coord.async_setup()
+        await schedule_helper.async_update_config(
+            {
+                "id": "heating",
+                "name": "Heating",
+                "monday": [{"from": "06:00", "to": "08:00"}],
+            }
+        )
+        await hass.async_block_till_done()
+        assert coord.schedule_mode == SCHEDULE_MODE_SCHEDULE
+        await coord.async_teardown()
+
+    async def test_missing_entity_programs_nothing(self, hass, mock_backend):
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+        await hass.async_block_till_done()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        assert coord._current_schedule is None
+        await coord.async_teardown()
+
+    async def test_helper_without_blocks_programs_nothing(
+        self, hass, mock_backend, freezer
+    ):
+        assert await async_setup_component(
+            hass, "schedule", {"schedule": {"heating": {"name": "Heating"}}}
+        )
+        await hass.async_block_till_done()
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+        await coord._schedule.async_sync_from_entity()
+        await hass.async_block_till_done()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        assert coord._current_schedule is None
+        await coord.async_teardown()
+        entity = hass.data[DATA_SCHEDULE].component.get_entity(SCHEDULE_HELPER)
+        await entity.async_remove()
+
+    async def test_invalid_helper_programs_nothing(
+        self, hass, mock_backend, schedule_helper, caplog
+    ):
+        """4 separate blocks on one day can't be stored on the TRV."""
+        coord = self._room(hass, mock_backend)
+        await coord.async_setup()
+        await schedule_helper.async_update_config(
+            {
+                "id": "heating",
+                "name": "Heating",
+                "monday": [
+                    {"from": "01:00", "to": "02:00"},
+                    {"from": "03:00", "to": "04:00"},
+                    {"from": "05:00", "to": "06:00"},
+                    {"from": "07:00", "to": "08:00"},
+                ],
+            }
+        )
+        await hass.async_block_till_done()
+        mock_backend.async_set_weekly_schedule.assert_not_called()
+        assert "exceeds maximum" in caplog.text
+        await coord.async_teardown()
 
 
 # ── Remote Climate Sync ───────────────────────────────────────────────

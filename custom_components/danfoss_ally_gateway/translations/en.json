@@ -171,5 +171,11 @@
                 "name": "{room_name} Load Balancing"
             }
         }
+    },
+    "issues": {
+        "z2m_schedule_unsupported": {
+            "title": "Weekly Schedule not supported for {name}",
+            "description": "Zigbee2MQTT does not expose per-day schedules (schedule_monday, ...) for {name}. Update Zigbee2MQTT to 2.14.4 or newer; until then the room schedule is not programmed to this TRV."
+        }
     }
 }

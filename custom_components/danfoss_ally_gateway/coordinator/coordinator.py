@@ -32,6 +32,7 @@ from homeassistant.core import (
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_state_change_event,
+    async_track_state_report_event,
 )
 
 from ..backend import DanfossBackend, TRVState
@@ -263,13 +264,18 @@ class RoomCoordinator:
 
         # Schedule helper entity
         if self._schedule._schedule_entity_id:
-            unsub = async_track_state_change_event(
-                self.hass,
-                [self._schedule._schedule_entity_id],
-                self._schedule.handle_schedule_entity_change,
-            )
-            self._unsub_callbacks.append(unsub)
-            await self._schedule.async_sync_from_entity()
+            for track in (
+                async_track_state_change_event,
+                async_track_state_report_event,
+            ):
+                self._unsub_callbacks.append(
+                    track(
+                        self.hass,
+                        [self._schedule._schedule_entity_id],
+                        self._schedule.handle_schedule_entity_change,
+                    )
+                )
+            await self._schedule.async_sync_from_entity(initial=True)
 
         # Load balancing
         if self._load_balance.enabled:
