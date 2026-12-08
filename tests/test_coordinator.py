@@ -994,7 +994,7 @@ class TestPowerCycleDetection:
         mock_backend.async_read_sw_error_code.return_value = "ok"
         mock_backend.async_get_weekly_schedule.return_value = [
             (1080, 2100),
-            (1320, 17000),
+            (1320, 1700),
         ]
 
         await coord._async_check_power_cycle()
