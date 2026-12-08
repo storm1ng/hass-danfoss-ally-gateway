@@ -929,14 +929,6 @@ class TestPowerCycleDetection:
 
         assert mock_backend.async_sync_time.call_count == 2
         mock_backend.async_clear_weekly_schedule.assert_not_called()
-        from collections import Counter
-
-        print(
-            Counter(
-                (c.args[0], c.kwargs["day_of_week"])
-                for c in mock_backend.async_set_weekly_schedule.call_args_list
-            )
-        )
         assert mock_backend.async_set_weekly_schedule.call_count == 14
         await coord.async_teardown()
 
