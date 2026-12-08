@@ -6,14 +6,22 @@ schedule entity watching, and power-cycle recovery.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import CALLBACK_TYPE, Event, EventStateChangedData, callback
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    Event,
+    EventStateChangedData,
+    EventStateReportedData,
+    callback,
+)
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 
-from ..backend import DanfossBackend
+from ..backend import DanfossBackend, ScheduleNotSupportedError
 from ..const import (
     POWER_CYCLE_CHECK_INTERVAL,
     PROGRAMMING_MODE_FROM_INT,
@@ -63,6 +71,8 @@ class ScheduleDelegate:
 
         self._current_schedule: WeeklySchedule | None = None
         self._mode: int = SCHEDULE_MODE_MANUAL
+        self._verify_task: asyncio.Task | None = None
+        self._unsupported_trvs: set[str] = set()
         self._power_cycle_timer: CALLBACK_TYPE | None = None
 
         # Power-cycle recovery dedup guard: TRVs currently being recovered
@@ -138,52 +148,115 @@ class ScheduleDelegate:
             )
             raise ValueError(f"Invalid schedule: {errors}")
 
+        processed = apply_midnight_crossing(schedule)
+        payloads = build_zcl_set_weekly_payloads(processed, include_empty_days=True)
+
         _LOGGER.info(
             "Programming schedule for room '%s' (%d total events)",
             self._room_name,
-            schedule.total_events,
+            processed.total_events,
         )
 
-        # Clear existing
         for trv_id in self._trv_ids:
+            await self._async_write_payloads(trv_id, payloads)
+
+        self._current_schedule = schedule
+        self._start_verification(processed)
+        _LOGGER.info("Schedule programming complete for room '%s'", self._room_name)
+
+    async def _async_write_payloads(
+        self, trv_id: str, payloads: list[dict[str, Any]]
+    ) -> None:
+        for payload in payloads:
             try:
-                await self._backend.async_clear_weekly_schedule(trv_id)
+                await self._backend.async_set_weekly_schedule(
+                    trv_id,
+                    day_of_week=payload["day_of_week"],
+                    num_transitions=payload["num_transitions"],
+                    mode=payload["mode"],
+                    transitions=payload["transitions"],
+                )
+            except ScheduleNotSupportedError as err:
+                if trv_id not in self._unsupported_trvs:
+                    self._unsupported_trvs.add(trv_id)
+                    _LOGGER.warning(
+                        "Skipping schedule for TRV %s inf room '%s': %s",
+                        trv_id,
+                        self._room_name,
+                        err,
+                    )
+                return
             except Exception:  # noqa: BLE001
                 _LOGGER.exception(
-                    "Failed to clear schedule on TRV %s in room '%s'",
+                    "Failed to program schedule day 0x%02X on TRV %s",
+                    payload["day_of_week"],
                     trv_id,
-                    self._room_name,
                 )
+        self._unsupported_trvs.discard(trv_id)
 
-        processed = apply_midnight_crossing(schedule)
-        payloads = build_zcl_set_weekly_payloads(processed)
+    def _start_verification(self, expected: WeeklySchedule) -> None:
+        if self._verify_task is not None and not self._verify_task.done():
+            self._verify_task.cancel()
 
-        if not payloads:
-            _LOGGER.info("No schedule events to program for room '%s'", self._room_name)
-            self._current_schedule = schedule
-            return
+        async def _verify_all() -> None:
+            for trv_id in self._trv_ids:
+                if trv_id in self._unsupported_trvs:
+                    continue
+                await self._async_verify_schedule(trv_id, expected)
 
-        for trv_id in self._trv_ids:
-            for payload in payloads:
-                try:
-                    await self._backend.async_set_weekly_schedule(
-                        trv_id,
-                        day_of_week=payload["day_of_week"],
-                        num_transitions=payload["num_transitions"],
-                        mode=payload["mode"],
-                        transitions=payload["transitions"],
-                    )
-                except Exception:  # noqa: BLE001
-                    _LOGGER.exception(
-                        "Failed to program schedule day 0x%02X on TRV %s",
-                        payload["day_of_week"],
-                        trv_id,
-                    )
+        # A tracked task (no a background task): it doesn't block programming,
+        # but hass.async_block_till_done() waits for it, which keeps tests
+        # deterministic and avoids "lingering task" failures.
+        self._verify_task = self.hass.async_create_task(
+            _verify_all(),
+            name=f"danfoss_ally_verify_schedule_{self._room_name}",
+            eager_start=False,
+        )
 
-        # Read-back verification
-        await self._async_verify_schedule(self._trv_ids[0], processed)
-        self._current_schedule = schedule
-        _LOGGER.info("Schedule programming complete for room '%s'", self._room_name)
+    async def _async_read_helper_schedule(self) -> WeeklySchedule | None:
+        state = self.hass.states.get(self._schedule_entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            _LOGGER.debug(
+                "Schedule entity %s unavailable for room '%s'",
+                self._schedule_entity_id,
+                self._room_name,
+            )
+            return None
+        try:
+            response = await self.hass.services.async_call(
+                "schedule",
+                "get_schedule",
+                {"entity_id": self._schedule_entity_id},
+                blocking=True,
+                return_response=True,
+            )
+        except HomeAssistantError as err:
+            _LOGGER.warning(
+                "Failed to read schedule from %s for room '%s': %s",
+                self._schedule_entity_id,
+                self._room_name,
+                err,
+            )
+            return None
+
+        data = (response or {}).get(self._schedule_entity_id)
+        if not data:
+            _LOGGER.info(
+                "No schedule blocks in %s for room '%s'",
+                self._schedule_entity_id,
+                self._room_name,
+            )
+            return None
+        try:
+            return from_ha_schedule(data, self._at_home_temp, self._away_temp)
+        except ValueError as err:
+            _LOGGER.error(
+                "Failed to convert schedule from %s for room '%s': %s",
+                self._schedule_entity_id,
+                self._room_name,
+                err,
+            )
+            return None
 
     async def _async_verify_schedule(
         self, trv_id: str, expected: WeeklySchedule
@@ -213,7 +286,7 @@ class ScheduleDelegate:
 
             if transitions is None:
                 _LOGGER.debug(
-                    "No schedule data returned for day %d from TRV %s",
+                    "Verification skipped (unknown): No schedule data returned for day %d from TRV %s",
                     day_idx,
                     trv_id,
                 )
@@ -262,68 +335,52 @@ class ScheduleDelegate:
 
     @callback
     def handle_schedule_entity_change(
-        self, event: Event[EventStateChangedData]
+        self, event: Event[EventStateChangedData] | Event[EventStateReportedData]
     ) -> None:
-        """Handle schedule helper entity state change."""
+        """Helper state change or block edit (edits may only fire state_reported)."""
         new_state = event.data.get("new_state")
         if new_state is None or new_state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
             return
         self.hass.async_create_task(self.async_sync_from_entity())
 
-    async def async_sync_from_entity(self) -> None:
-        """Read HA schedule helper entity and program to TRVs."""
+    async def async_sync_from_entity(self, *, initial: bool = False) -> None:
+        """Sync the helper to the TRVs.
+
+        initial=True (setup/reload): only remember the helper's schedule as
+        baseline, don't write the TRVs. They are written on the next real
+        change, power-cycle recovery or set_room_schedule.
+        """
         if not self._schedule_entity_id:
             return
+        schedule = await self._async_read_helper_schedule()
+        if schedule is None or schedule.is_empty:
+            return
 
-        state = self.hass.states.get(self._schedule_entity_id)
-        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        if schedule == self._current_schedule:
             _LOGGER.debug(
-                "Schedule entity %s unavailable for room '%s'",
+                "Schedule from %s unchanged for room '%s', skipping",
                 self._schedule_entity_id,
                 self._room_name,
             )
             return
 
-        schedule_blocks = state.attributes.get("schedule")
-        if not schedule_blocks:
-            _LOGGER.debug(
-                "No schedule blocks in %s for room '%s'",
-                self._schedule_entity_id,
-                self._room_name,
-            )
-            return
-
-        try:
-            schedule = from_ha_schedule(
-                schedule_blocks, self._at_home_temp, self._away_temp
-            )
-        except ValueError as err:
-            _LOGGER.error(
-                "Failed to convert schedule from %s for room '%s': %s",
-                self._schedule_entity_id,
-                self._room_name,
-                err,
-            )
-            return
-
-        if schedule.is_empty:
-            _LOGGER.debug(
-                "Empty schedule from %s for room '%s', skipping",
+        if initial:
+            self._current_schedule = schedule
+            _LOGGER.info(
+                "Loaded schedule baseline from %s for room '%s' (not written to TRVs)",
                 self._schedule_entity_id,
                 self._room_name,
             )
             return
 
         _LOGGER.info(
-            "Syncing schedule from %s to room '%s' (%d events, "
-            "at_home=%.1f°C, away=%.1f°C)",
+            "Syncing schedule from %s to room '%s' (%d events, at_home=%.1f°C, away=%.1f°C)",
             self._schedule_entity_id,
             self._room_name,
             schedule.total_events,
             self._at_home_temp,
             self._away_temp,
         )
-
         try:
             await self.async_program_schedule(schedule)
         except Exception:  # noqa: BLE001
@@ -398,13 +455,18 @@ class ScheduleDelegate:
                 await self.async_handle_rejoin(trv_id)
                 continue
 
+            probe = self._probe_day_mask()
+            if probe is None:
+                return
             try:
                 transitions = await self._backend.async_get_weekly_schedule(
-                    trv_id, 0x02
+                    trv_id, probe
                 )
             except Exception:  # noqa: BLE001
                 continue
 
+            if transitions is None:
+                continue  # unkwnown (unsupported / no reply) - not a power cycle
             if not transitions:
                 _LOGGER.warning(
                     "TRV %s in room '%s' has empty schedule (power cycle?). "
@@ -419,11 +481,17 @@ class ScheduleDelegate:
         if self._current_schedule is None:
             return
 
-        try:
-            transitions = await self._backend.async_get_weekly_schedule(trv_id, 0x02)
-        except Exception:  # noqa: BLE001
-            _LOGGER.debug("Failed to read schedule from TRV %s after rejoin", trv_id)
-            transitions = None
+        probe = self._probe_day_mask()
+        transitions = None
+        if probe is not None:
+            try:
+                transitions = await self._backend.async_get_weekly_schedule(
+                    trv_id, probe
+                )
+            except Exception:  # noqa: BLE001
+                transitions = None
+        if transitions:
+            return
 
         if not transitions:
             _LOGGER.warning(
@@ -454,29 +522,9 @@ class ScheduleDelegate:
         if self._current_schedule is None:
             return
 
-        try:
-            await self._backend.async_clear_weekly_schedule(trv_id)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("Failed to clear schedule on TRV %s", trv_id)
-
         processed = apply_midnight_crossing(self._current_schedule)
-        payloads = build_zcl_set_weekly_payloads(processed)
-
-        for payload in payloads:
-            try:
-                await self._backend.async_set_weekly_schedule(
-                    trv_id,
-                    day_of_week=payload["day_of_week"],
-                    num_transitions=payload["num_transitions"],
-                    mode=payload["mode"],
-                    transitions=payload["transitions"],
-                )
-            except Exception:  # noqa: BLE001
-                _LOGGER.exception(
-                    "Failed to re-program schedule day 0x%02X on TRV %s",
-                    payload["day_of_week"],
-                    trv_id,
-                )
+        payloads = build_zcl_set_weekly_payloads(processed, include_empty_days=True)
+        await self._async_write_payloads(trv_id, payloads)
 
         _LOGGER.info(
             "Re-programmed schedule on TRV %s in room '%s'",
@@ -485,7 +533,20 @@ class ScheduleDelegate:
         )
 
     def cancel_timer(self) -> None:
-        """Cancel the power-cycle check timer."""
+        """Cancel the power-cycle check timer and a running verification."""
         if self._power_cycle_timer is not None:
             self._power_cycle_timer()
             self._power_cycle_timer = None
+        if self._verify_task is not None and not self._verify_task.done():
+            self._verify_task.cancel()
+        self._verify_task = None
+
+    def _probe_day_mask(self) -> int | None:
+        """Bitmask of the first day that has events in the programmed schedule."""
+        if self._current_schedule is None:
+            return None
+        processed = apply_midnight_crossing(self._current_schedule)
+        for day_idx, day in enumerate(processed.days):
+            if not day.is_empty:
+                return SCHEDULE_DOW_ALL[day_idx]
+        return None

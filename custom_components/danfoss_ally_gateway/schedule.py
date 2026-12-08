@@ -447,7 +447,6 @@ def from_ha_schedule(
             day_blocks[day_idx].append(
                 (_time_to_minutes(block["from"]), _time_to_minutes(block["to"]))
             )
-            _LOGGER.debug(day_blocks[day_idx])
 
     schedule = WeeklySchedule()
 
