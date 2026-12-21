@@ -16,12 +16,8 @@ jobs:
       matrix:
         include:
           - homeassistant-version: "2026.11.0"
-            test-helper-version: "2026.11.0"
-            extra-pins: ""
             label: "minimum (2026.11.0)"
           - homeassistant-version: ""
-            test-helper-version: ""
-            extra-pins: ""
             label: "latest stable"
     name: "HA ${{ matrix.label }}"
     steps:
@@ -42,15 +38,13 @@ jobs:
           else
             TARGET_VERSION=$(gh api repos/home-assistant/core/releases/latest --jq '.tag_name')
           fi
-          TEST_HELPER="pytest-homeassistant==${TARGET_VERSION}"
 
           CONSTRAINTS="https://raw.githubusercontent.com/home-assistant/core/refs/tags/${TARGET_VERSION}/homeassistant/package_constraints.txt"
 
           pip install -c "$CONSTRAINTS" \
             -r requirements_test.txt \
             "homeassistant==${TARGET_VERSION}" \
-            "${TEST_HELPER}" \
-            ${{ matrix.extra-pins }}
+            "pytest-homeassistant==${TARGET_VERSION}"
 
       - name: Run tests
         run: pytest tests/ --cov=custom_components/danfoss_ally_gateway --cov-report=term-missing
