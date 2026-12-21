@@ -34,16 +34,24 @@ jobs:
           python-version: "3.14"
 
       - name: Install dependencies
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          pip install -r requirements_test.txt
           if [ -n "${{ matrix.homeassistant-version }}" ]; then
-            pip install \
-              "homeassistant==${{ matrix.homeassistant-version }}" \
-              "pytest-homeassistant==${{ matrix.test-helper-version }}" \
-              "${{ matrix.extra-pins }}"
+            TARGET_VERSION="${{ matrix.homeassistant-version }}"
+            TEST_HELPER="pytest-homeassistant==${{ matrix.test-helper-version }}"
           else
-            pip install homeassistant
+            TARGET_VERSION=$(gh api repos/home-assistant/core/releases/latest --jq '.tag_name')
+            TEST_HELPER="pytest-homeassistant"
           fi
+
+          CONSTRAINTS="https://raw.githubusercontent.com/home-assistant/core/refs/tags/${TARGET_VERSION}/homeassistant/package_constraints.txt"
+
+          pip install -c "$CONSTRAINTS" \
+            -r requirements_test.txt \
+            "homeassistant==${TARGET_VERSION}" \
+            "${TEST_HELPER}" \
+            ${{ matrix.extra-pins }}
 
       - name: Run tests
         run: pytest tests/ --cov=custom_components/danfoss_ally_gateway --cov-report=term-missing
