@@ -22,8 +22,12 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements.txt
-          pip install -r requirements_test.txt
+          TARGET_VERSION=$(sed -n 's/^homeassistant==//p' requirements.txt | head -n1)
+          pip install \
+            -c "https://raw.githubusercontent.com/home-assistant/core/refs/tags/${TARGET_VERSION}/homeassistant/package_constraints.txt" \
+            -r requirements.txt \
+            -r requirements_test.txt \
+            "pytest-homeassistant==${TARGET_VERSION}"
 
       - name: Run tests
         run: pytest tests/ --cov=custom_components/danfoss_ally_gateway --cov-report=term-missing
